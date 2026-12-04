@@ -1,0 +1,59 @@
+# DataEnhance.WpfCpp · 数据标注增强与格式转换
+
+统一的 Det / Seg / Obb 工业视觉数据集处理工具，采用 **C++17 + OpenCV / HALCON + C# WPF**。
+单一主界面完成标注转换、图像裁切、数据增强、标注可视化，处理进程与界面隔离，支持中文路径和批量容错。
+
+## 快速开始
+
+1. 安装 Visual Studio（C++ 桌面开发、.NET 桌面开发）、.NET 10 SDK、Windows SDK，以及 x64 OpenCV SDK。
+2. 复制 [build.local.props.example](build.local.props.example) 为 build.local.props，填写本机 SDK 路径。HALCON SDK 可选。
+3. **双击 [DataEnhance.sln](DataEnhance.sln)**，选 Debug | x64 或 Release | x64，将 DataEnhance 设为启动项目，按 F5。
+4. 或在 PowerShell 中执行：
+
+       .\build.ps1 -Configuration Debug
+       .\build.ps1 -Configuration Release
+
+Release 默认发布到 release/DataEnhance.exe；Debug 主程序在 artifacts/app/Debug/DataEnhance.exe。
+本仓库不包含第三方 SDK、发布文件、测试图片和本机配置。部署请保留同一发布目录中 exe、dll、.NET 配置文件。
+
+## 功能
+
+| 任务 | YOLO 格式 |
+| --- | --- |
+| Det | class_id cx cy w h |
+| Seg | class_id x1 y1 x2 y2 ... |
+| Obb | class_id x1 y1 ... x4 y4 或 class_id cx cy w h angle（rad / deg） |
+
+- HALCON DL dataset .hdict 与 YOLO 双向转换（包含类别信息）。
+- 滑动窗口裁切、自动覆盖边缘、黑边补齐、最小面积过滤。
+- 旋转、透视、平移、翻转、亮度、对比度、高斯噪声、Cutout 八种增强。
+- 当前图像标注预览、键盘/按钮导航、单张预览和跳转。
+- 1～4 个逐图处理进程、错误日志、停止任务、输出冲突保护。
+- WPF 启动自动适应显示器工作区，支持系统 DPI、滚动功能页与可折叠日志。
+
+## 开发文档
+
+- [构建与 Visual Studio 调试](docs/build-debug.md)
+- [软件架构与源码导航](docs/architecture.md)
+- [算法、坐标与数据约定](docs/algorithms.md)
+- [操作指南](docs/user-guide.md)
+- [测试、性能与结构审查](docs/testing-review.md)
+- [原 Python 工程迁移审查](MIGRATION_REVIEW.md)
+
+## 项目结构
+
+    DataEnhance.sln                 # VS 统一解决方案（无需先生成 CMake）
+    app/                            # DataEnhance WPF 主程序
+    native/
+      VisionCore.vcxproj            # 共享几何、图像 I/O 和标签核心
+      VisionWorker.vcxproj          # 裁切、增强、预览
+      HalconWorker.vcxproj          # 格式转换（无 HALCON SDK 时构建提示程序）
+      NativeDependencies.props      # Debug/Release 依赖、输出目录
+    docs/                           # 使用、设计、调试和测试文档
+    tests/                          # 可复现的合成数据测试脚本
+    build.ps1                       # VS MSBuild 一键构建
+    build.local.props.example       # 本机 SDK 配置模板
+
+## 兼容性
+
+HALCON 转换支持已导出的 DL dataset .hdict，不直接读取 Deep Learning Tool 项目 .dltp。YOLO 多边形不能无损表达带孔 mask；边界 OBB 需要裁切后拟合并可能等比缩小。详情见算法文档。生产使用前请用真实标注库和长时间批处理进一步验收。

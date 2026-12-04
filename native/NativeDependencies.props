@@ -1,0 +1,46 @@
+﻿<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- Machine-specific properties are local and never committed. Environment variables
+       or explicit MSBuild properties are alternatives. -->
+  <Import Project="..\build.local.props" Condition="Exists('..\build.local.props')" />
+  <PropertyGroup>
+    <OpenCvRoot Condition="'$(OpenCvRoot)'==''">$(OPENCV_ROOT)</OpenCvRoot>
+    <OpenCvVersion Condition="'$(OpenCvVersion)'==''">4120</OpenCvVersion>
+    <OpenCvToolset Condition="'$(OpenCvToolset)'==''">vc16</OpenCvToolset>
+    <HalconRoot Condition="'$(HalconRoot)'==''">$(HALCONROOT)</HalconRoot>
+    <NativeDebugSymbols Condition="'$(NativeDebugSymbols)'==''">true</NativeDebugSymbols>
+    <OpenCvSuffix Condition="'$(Configuration)'=='Debug'">d</OpenCvSuffix>
+    <OpenCvBase>opencv_world$(OpenCvVersion)$(OpenCvSuffix)</OpenCvBase>
+    <OpenCvLibrary Condition="'$(OpenCvLibrary)'==''">$(OpenCvRoot)\x64\$(OpenCvToolset)\lib\$(OpenCvBase).lib</OpenCvLibrary>
+    <OpenCvRuntime Condition="'$(OpenCvRuntime)'==''">$(OpenCvRoot)\x64\$(OpenCvToolset)\bin\$(OpenCvBase).dll</OpenCvRuntime>
+    <HalconAvailable Condition="Exists('$(HalconRoot)\include\halconcpp\HalconCpp.h') And Exists('$(HalconRoot)\lib\x64-win64\halconcpp.lib')">true</HalconAvailable>
+    <OutDir>$(MSBuildThisFileDirectory)..\artifacts\native\$(Configuration)\</OutDir>
+    <LinkIncremental>false</LinkIncremental>
+    <IntDir>$(MSBuildThisFileDirectory)..\artifacts\obj\$(MSBuildProjectName)\$(Configuration)\</IntDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <WarningLevel>Level4</WarningLevel>
+      <ConformanceMode>true</ConformanceMode>
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <PreprocessorDefinitions>NOMINMAX;WIN32_LEAN_AND_MEAN;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(OpenCvRoot)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <DebugInformationFormat Condition="'$(Configuration)'=='Debug'">OldStyle</DebugInformationFormat>
+      <RuntimeLibrary Condition="'$(Configuration)'=='Debug'">MultiThreadedDebugDLL</RuntimeLibrary>
+      <RuntimeLibrary Condition="'$(Configuration)'=='Release'">MultiThreadedDLL</RuntimeLibrary>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>$(OpenCvLibrary);%(AdditionalDependencies)</AdditionalDependencies>
+      <GenerateDebugInformation Condition="'$(Configuration)'=='Debug' And '$(NativeDebugSymbols)'=='true'">DebugFull</GenerateDebugInformation>
+      <GenerateDebugInformation Condition="'$(Configuration)'=='Debug' And '$(NativeDebugSymbols)'!='true'">false</GenerateDebugInformation>
+      <GenerateDebugInformation Condition="'$(Configuration)'=='Release'">false</GenerateDebugInformation>
+      <SubSystem>Console</SubSystem>
+    </Link>
+  </ItemDefinitionGroup>
+  <Target Name="ValidateNativeSdks" BeforeTargets="PrepareForBuild">
+    <Error Condition="!Exists('$(OpenCvRoot)\include\opencv2\opencv.hpp')" Text="OpenCV headers not found. Set OPENCV_ROOT or build.local.props." />
+    <Error Condition="!Exists('$(OpenCvLibrary)')" Text="Missing $(Configuration) OpenCV library: $(OpenCvLibrary)" />
+    <Error Condition="!Exists('$(OpenCvRuntime)')" Text="Missing $(Configuration) OpenCV runtime: $(OpenCvRuntime)" />
+  </Target>
+</Project>

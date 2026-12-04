@@ -1,0 +1,13 @@
+{
+  "profiles": {
+    "DataEnhance (WPF)": {
+      "commandName": "Project"
+    },
+    "DataEnhance (wait for native debugger)": {
+      "commandName": "Project",
+      "environmentVariables": {
+        "DATAENHANCE_WAIT_FOR_NATIVE_DEBUGGER": "1"
+      }
+    }
+  }
+}

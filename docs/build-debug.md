@@ -1,0 +1,76 @@
+﻿# 01 · 构建与 Visual Studio 调试
+
+## 环境
+
+- Windows 10/11，x64。
+- Visual Studio 2026（v145）。也可在兼容 .NET 10 的 VS/MSBuild 环境中使用相应工具集，项目默认对 VS 17 选择 v143；本项目实测环境为 VS 2026。
+- .NET 10 SDK、Windows Desktop Runtime 10、Windows SDK。
+- OpenCV C++ SDK，推荐与当前验证一致的 4.12.0（world 库）。需要 include、x64/vc16/lib、x64/vc16/bin；Debug 必须有带 d 后缀的 lib 和 DLL，Release 必须有不带 d 后缀的版本。
+- HALCON 24.05 Progress（可选）。若构建机器不具备 HALCON SDK，生成提示性质的 HalconWorker，不影响 OpenCV 功能。使用真正的转换还需要 HALCON 许可证。
+
+## 配置 SDK（只做一次）
+
+复制根目录 build.local.props.example 为 build.local.props，修改 OpenCvRoot、OpenCvVersion、OpenCvToolset、HalconRoot。
+例如 OpenCvVersion=4120 表示 opencv_world4120.lib / opencv_world4120d.lib。
+也可按环境变量 OPENCV_ROOT、HALCONROOT 或 MSBuild 属性配置。
+本机配置不提交到 Git。
+
+## VS F5 调试管理代码
+
+1. 打开根目录 DataEnhance.sln，不需要先执行 CMake。
+2. 选择 Debug | x64。
+3. 右键 DataEnhance 项目，选择“设为启动项目”。
+4. 在 MainWindow.Batch.cs 的 Run 或 WorkerClient.cs 的 RunAsync 上设置断点，F5 后开始裁切/转换。
+5. 解决方案自动先生成两个 C++ worker，之后将同配置的 exe、DLL 及存在的 PDB 复制到 WPF 运行目录。
+
+## C++ 源码断点调试
+
+### 方式 A：直接启动 worker（推荐定位算法）
+
+将 VisionWorker 或 HalconWorker 设为启动项目；在项目属性 → 调试 → 命令参数中填下列参数。工作目录为 $(OutDir)，无需 Python。
+在 worker.cpp 的 wmain、tile、augment 或 core.cpp 的 readLabels、clipped 中设断点。
+
+准备一张测试图片和对应标签文件。例如 Det 标签：
+
+    0 0.5 0.5 0.4 0.4
+
+裁切命令参数（目录按本机修改，输出目录先创建）：
+
+    op tile task Det image "C:\test\images\a.png" label "C:\test\labels\a.txt" outImages "C:\test\out_images" outLabels "C:\test\out_labels" width 640 height 640 strideX 600 strideY 600 minArea 1
+
+预览命令参数：
+
+    op preview task Det image "C:\test\images\a.png" label "C:\test\labels\a.txt" preview "C:\test\preview.png"
+
+HALCON 反向转换示例：
+
+    op import task Det images "C:\test\images" labels "C:\test\labels" classes "C:\test\class_info.json" output "C:\test\out.hdict"
+
+### 方式 B：由 WPF 启动后附加到 C++ 子进程
+
+WPF 调试器并不会自动附加到新启动的 native worker。为便于短时间任务调试：
+
+1. 选择 Debug | x64，WPF 启动配置选 “DataEnhance (wait for native debugger)”。
+2. 只选一张测试图片，并行数设为 1。
+3. 点击开始处理，日志出现 DEBUG waiting for native debugger; PID ...
+4. VS 菜单：调试 → 附加到进程，选择该 PID 对应 VisionWorker.exe / HalconWorker.exe，代码类型选择本机（Native）。
+5. 附加后 worker 自动中断，可继续单步进入算法。默认至多等待120秒；停止标记在等待中也生效。
+6. 普通运行使用 “DataEnhance (WPF)” 配置；Release 不等待。
+
+若运行配置未显示第二项，可在 VS 启动配置中设置环境变量 DATAENHANCE_WAIT_FOR_NATIVE_DEBUGGER=1。
+
+## 命令行与输出
+
+    .\build.ps1 -Configuration Debug -NoPublish
+    .\build.ps1 -Configuration Release
+    .\build.ps1 -Configuration Release -OpenCvRoot "C:\SDK\opencv\build" -HalconRoot "C:\Program Files\MVTec\HALCON-24.05-Progress"
+
+本项目以 VS MSBuild 为主构建方式。原 CMakeLists.txt 仅为 native 替代构建入口，并非 VS 解决方案前置步骤。
+输出：artifacts/native/{Configuration}、artifacts/app/{Configuration}；release 为 Release 发布目录。日志在主程序目录下 logs。
+
+## 排查
+
+- 找不到 OpenCV：核对 build.local.props 和 OpenCvVersion/Toolset。不要将 Debug 配置链接到 Release OpenCV。
+- 找不到 HALCON DLL：核对 HALCONROOT 和 PATH（HALCON 的 bin/x64-win64）。
+- LNK1101：MSPDB140.DLL 版本错误。当前自动化环境曾遇到 Debug 链接器生成 PDB 时的此错误；项目仍保留 Debug 的 /Z7、/DEBUG:FULL 和非增量链接设置，通常应从正常 VS 开发环境检查/修复一致的 MSVC 安装后重试。若运行时测试需要临时绕开 PDB 生成，执行 .\build.ps1 -Configuration Debug -NoNativeSymbols（即 NativeDebugSymbols=false），仅用于环境诊断，不是实际断点调试配置。
+- 断点空心：确认是 Debug 子进程、已附加正确的 PID，VS“模块”窗口中符号已加载。

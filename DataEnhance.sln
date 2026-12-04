@@ -1,0 +1,54 @@
+﻿Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 18
+VisualStudioVersion = 18.0.0.0
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DataEnhance", "app\DataEnhance.csproj", "{2D7876B0-3B51-49F6-9B85-4319942B4D64}"
+	ProjectSection(ProjectDependencies) = postProject
+		{FDA0FF14-3CF1-4B1F-B311-6D714EBE8B50} = {FDA0FF14-3CF1-4B1F-B311-6D714EBE8B50}
+		{1A008A12-6682-4798-837C-0526B276D8DB} = {1A008A12-6682-4798-837C-0526B276D8DB}
+	EndProjectSection
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "VisionCore", "native\VisionCore.vcxproj", "{A56B2614-2E25-4C0C-9A2F-251C6F5059C1}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "VisionWorker", "native\VisionWorker.vcxproj", "{FDA0FF14-3CF1-4B1F-B311-6D714EBE8B50}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "HalconWorker", "native\HalconWorker.vcxproj", "{1A008A12-6682-4798-837C-0526B276D8DB}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "docs", "docs", "{FB208378-1F47-4B28-B556-DBAB950D4312}"
+	ProjectSection(SolutionItems) = preProject
+		README.md = README.md
+		docs\build-debug.md = docs\build-debug.md
+		docs\architecture.md = docs\architecture.md
+		docs\algorithms.md = docs\algorithms.md
+		docs\user-guide.md = docs\user-guide.md
+		docs\testing-review.md = docs\testing-review.md
+		MIGRATION_REVIEW.md = MIGRATION_REVIEW.md
+	EndProjectSection
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|x64 = Debug|x64
+		Release|x64 = Release|x64
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{2D7876B0-3B51-49F6-9B85-4319942B4D64}.Debug|x64.ActiveCfg = Debug|x64
+		{2D7876B0-3B51-49F6-9B85-4319942B4D64}.Debug|x64.Build.0 = Debug|x64
+		{2D7876B0-3B51-49F6-9B85-4319942B4D64}.Release|x64.ActiveCfg = Release|x64
+		{2D7876B0-3B51-49F6-9B85-4319942B4D64}.Release|x64.Build.0 = Release|x64
+		{A56B2614-2E25-4C0C-9A2F-251C6F5059C1}.Debug|x64.ActiveCfg = Debug|x64
+		{A56B2614-2E25-4C0C-9A2F-251C6F5059C1}.Debug|x64.Build.0 = Debug|x64
+		{A56B2614-2E25-4C0C-9A2F-251C6F5059C1}.Release|x64.ActiveCfg = Release|x64
+		{A56B2614-2E25-4C0C-9A2F-251C6F5059C1}.Release|x64.Build.0 = Release|x64
+		{FDA0FF14-3CF1-4B1F-B311-6D714EBE8B50}.Debug|x64.ActiveCfg = Debug|x64
+		{FDA0FF14-3CF1-4B1F-B311-6D714EBE8B50}.Debug|x64.Build.0 = Debug|x64
+		{FDA0FF14-3CF1-4B1F-B311-6D714EBE8B50}.Release|x64.ActiveCfg = Release|x64
+		{FDA0FF14-3CF1-4B1F-B311-6D714EBE8B50}.Release|x64.Build.0 = Release|x64
+		{1A008A12-6682-4798-837C-0526B276D8DB}.Debug|x64.ActiveCfg = Debug|x64
+		{1A008A12-6682-4798-837C-0526B276D8DB}.Debug|x64.Build.0 = Debug|x64
+		{1A008A12-6682-4798-837C-0526B276D8DB}.Release|x64.ActiveCfg = Release|x64
+		{1A008A12-6682-4798-837C-0526B276D8DB}.Release|x64.Build.0 = Release|x64
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+EndGlobal

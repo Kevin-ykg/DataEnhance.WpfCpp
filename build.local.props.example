@@ -1,0 +1,9 @@
+<Project>
+  <!-- Copy to build.local.props and edit the paths; do not commit the local file. -->
+  <PropertyGroup>
+    <OpenCvRoot>C:\SDK\opencv\build</OpenCvRoot>
+    <OpenCvVersion>4120</OpenCvVersion>
+    <OpenCvToolset>vc16</OpenCvToolset>
+    <HalconRoot>C:\Program Files\MVTec\HALCON-24.05-Progress</HalconRoot>
+  </PropertyGroup>
+</Project>

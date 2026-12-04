@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>DataEnhance</AssemblyName>
+    <ApplicationIcon>Assets\DataEnhance.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <OutputPath>..\artifacts\app\$(Configuration)\</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <NativeOutputDir Condition="'$(NativeOutputDir)'==''">$(MSBuildProjectDirectory)\..\artifacts\native\$(Configuration)\</NativeOutputDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="Assets\DataEnhance.ico" />
+  </ItemGroup>
+  <!-- Files are resolved at execution time, after the solution built both workers.
+       Never copy Release binaries into a Debug app (or vice versa). -->
+  <Target Name="CopyNativeWorkers" AfterTargets="Build">
+    <Error Condition="!Exists('$(NativeOutputDir)VisionWorker.exe')" Text="VisionWorker not built. Build DataEnhance.sln (x64) before building the app alone." />
+    <ItemGroup>
+      <NativeFiles Include="$(NativeOutputDir)VisionWorker.exe;$(NativeOutputDir)HalconWorker.exe" />
+      <NativeFiles Include="$(NativeOutputDir)*Worker.pdb;$(NativeOutputDir)opencv_world*.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(NativeFiles)" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="PublishNativeWorkers" AfterTargets="Publish">
+    <ItemGroup>
+      <NativePublishFiles Include="$(NativeOutputDir)VisionWorker.exe;$(NativeOutputDir)HalconWorker.exe;$(NativeOutputDir)*Worker.pdb;$(NativeOutputDir)opencv_world*.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(NativePublishFiles)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

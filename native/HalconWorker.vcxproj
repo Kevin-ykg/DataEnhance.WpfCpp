@@ -1,0 +1,39 @@
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{1A008A12-6682-4798-837C-0526B276D8DB}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <RootNamespace>HalconWorker</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Release'">false</UseDebugLibraries>
+    <PlatformToolset Condition="'$(VisualStudioVersion)'=='17.0'">v143</PlatformToolset>
+    <PlatformToolset Condition="'$(PlatformToolset)'==''">v145</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <WholeProgramOptimization Condition="'$(Configuration)'=='Release'">true</WholeProgramOptimization>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <Import Project="NativeDependencies.props" />
+  <ItemDefinitionGroup Condition="'$(HalconAvailable)'=='true'">
+    <ClCompile><AdditionalIncludeDirectories>$(HalconRoot)\include;$(HalconRoot)\include\halconcpp;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile>
+    <Link><AdditionalDependencies>$(HalconRoot)\lib\x64-win64\halconcpp.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="halcon_worker.cpp" Condition="'$(HalconAvailable)'=='true'" />
+    <ClCompile Include="halcon_unavailable.cpp" Condition="'$(HalconAvailable)'!='true'" />
+  </ItemGroup>
+  <Target Name="WarnHalconUnavailable" BeforeTargets="PrepareForBuild" Condition="'$(HalconAvailable)'!='true'">
+    <Message Importance="high" Text="HALCON SDK not configured: building a conversion-unavailable stub." />
+  </Target>
+  <ItemGroup>
+    <ProjectReference Include="VisionCore.vcxproj"><Project>{A56B2614-2E25-4C0C-9A2F-251C6F5059C1}</Project></ProjectReference>
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>
