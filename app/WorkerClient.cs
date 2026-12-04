@@ -25,6 +25,9 @@ internal static class WorkerClient
                                                  StandardOutputEncoding = Encoding.UTF8,
                                                  StandardErrorEncoding = Encoding.UTF8,
                                                  WorkingDirectory = AppContext.BaseDirectory };
+        start.Environment["OPENCV_LOG_LEVEL"] = "WARN";
+        foreach (var backend in new[] { "ONETBB", "TBB", "OPENMP" })
+            start.Environment["OPENCV_PARALLEL_PRIORITY_" + backend] = "0";
         foreach (var (key, value) in arguments)
         {
             start.ArgumentList.Add(key);
@@ -45,8 +48,13 @@ internal static class WorkerClient
         // a single string would grow memory if a third-party SDK emitted many diagnostics.
         async Task ReadAsync(StreamReader reader, string prefix)
         {
+            int lines = 0;
             while (await reader.ReadLineAsync() is string line)
+            {
                 onLine(prefix + line);
+                if (++lines % 32 == 0)
+                    await Task.Yield();
+            }
         }
 
         try

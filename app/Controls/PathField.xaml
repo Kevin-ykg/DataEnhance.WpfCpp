@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl x:Class="DataEnhance.Controls.PathField" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" x:Name="Root">
+    <Grid Margin="2">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="155" />
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+        <TextBlock Text="{Binding Title, ElementName=Root}" Margin="4" VerticalAlignment="Center" Foreground="#333333" FontWeight="Normal" TextWrapping="Wrap" />
+        <Grid Grid.Column="1">
+            <TextBox x:Name="Input" TextChanged="Input_TextChanged" AutomationProperties.Name="{Binding Title, ElementName=Root}" />
+            <!-- Watermark is separate from the text value; no placeholder can be sent to a worker. -->
+            <TextBlock x:Name="Watermark" Text="{Binding Placeholder, ElementName=Root}" Foreground="#94A3B8" Margin="10,0" VerticalAlignment="Center" IsHitTestVisible="False" TextTrimming="CharacterEllipsis" FontWeight="Normal" />
+        </Grid>
+        <Button Grid.Column="2" Content="浏览..." Background="#6C757D" Click="Browse_Click" />
+    </Grid>
+</UserControl>

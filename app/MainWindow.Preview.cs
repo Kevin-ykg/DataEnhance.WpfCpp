@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -13,6 +13,75 @@ namespace DataEnhance;
 
 public sealed partial class MainWindow
 {
+    private sealed record PreviewClassRow(int Id, string Name);
+    private Dictionary<int, string> _previewClasses = new();
+    private string _previewClassSource = "请先加载数据";
+
+    /// <summary>Use an explicit JSON file when provided; otherwise search the selected image
+    /// and label directories and their parents. Conflicting metadata needs a user choice.</summary>
+    private void LoadPreviewClasses(Dictionary<string, string> a)
+    {
+        _previewClasses.Clear();
+        _previewClassSource = "未找到 class_info.json；仅显示当前图像的类别 ID。";
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(a["classes"]))
+            {
+                _previewClasses = ReadClassInfo(RequireFile(a["classes"]));
+                _previewClassSource = $"已加载 {Path.GetFileName(a["classes"])}";
+                return;
+            }
+            var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void Probe(string? dir)
+            {
+                if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+                    return;
+                string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dir));
+                string local = Path.Combine(full, "class_info.json");
+                if (File.Exists(local))
+                    candidates.Add(local);
+                string? parent = Directory.GetParent(full)?.FullName;
+                if (parent != null)
+                {
+                    string upper = Path.Combine(parent, "class_info.json");
+                    if (File.Exists(upper))
+                        candidates.Add(upper);
+                }
+            }
+            Probe(a["labels"]);
+            if (!string.IsNullOrWhiteSpace(a["single"]))
+                Probe(Path.GetDirectoryName(Path.GetFullPath(a["single"])));
+            else
+                Probe(a["images"]);
+            if (candidates.Count == 0)
+                return;
+            var maps = candidates.Select(path => (Path: path, Classes: ReadClassInfo(path))).ToList();
+            var first = maps[0].Classes;
+            if(maps.Any(m=>m.Classes.Count!=first.Count || first.Any(kv=>!m.Classes.TryGetValue(kv.Key,out string? name)||name!=kv.Value)))
+            {
+                _previewClassSource = "发现多份不一致的 class_info.json，请手动选择类别文件；暂仅显示 ID。";
+                return;
+            }
+            _previewClasses = first;
+            _previewClassSource = $"自动加载 class_info.json（{first.Count} 个类别）";
+        }
+        catch (Exception ex)
+        {
+            _previewClassSource = "类别信息无效：请检查或手动选择 JSON；暂仅显示 ID。";
+            Append("类别信息读取失败：" + ex.Message, true);
+        }
+    }
+
+    private void ShowPreviewClasses(IEnumerable<int> currentIds)
+    {
+        var rows = _previewClasses.Select(kv => new PreviewClassRow(kv.Key, kv.Value)).ToList();
+        foreach (int id in currentIds.Distinct().Order())
+            if (!_previewClasses.ContainsKey(id))
+                rows.Add(new PreviewClassRow(id, "（未提供类名）"));
+        _classGrid.ItemsSource = rows;
+        _classInfoStatus.Text = _previewClassSource;
+    }
+
     // Lock the task selector and tabs before scanning a directory, not only before
     // showing the image. This prevents the task or path from changing mid-enumeration.
     private void SetPreviewBusy(bool busy)
@@ -21,6 +90,7 @@ public sealed partial class MainWindow
         _task.IsEnabled = !busy;
         _obb.IsEnabled = !busy;
         _tabs.IsEnabled = !busy;
+        RefreshAllActions();
     }
 
     private async Task LoadPreview()
@@ -39,13 +109,13 @@ public sealed partial class MainWindow
             if (_previewFiles.Count == 0)
                 throw new IOException("没有可浏览图像");
             _previewIndex = 0;
+            LoadPreviewClasses(a);
+            ShowPreviewClasses(Array.Empty<int>());
             await ShowPreviewCore();
         }
         catch (Exception ex)
         {
-            _previewFiles.Clear();
-            _image.Source = null;
-            _previewInfo.Text = ex.Message;
+            ClearPreview(ex.Message);
             Append(ex.Message, true);
         }
         finally
@@ -96,12 +166,16 @@ public sealed partial class MainWindow
             a["preview"] = temp;
             a["missingEmpty"] = "1";
             int count = 0;
+            var currentIds = new HashSet<int>();
             _previewInfo.Text = $"{_previewIndex+1}/{_previewFiles.Count}  {Path.GetFileName(file)}  加载中...";
             int exit = await WorkerClient.RunAsync("VisionWorker.exe", a,
                                                    line =>
                                                    {
                                                        if (line.StartsWith("OBJECTS "))
                                                            int.TryParse(line[8..], out count);
+                                                       else if (line.StartsWith("CLASS_ID ") &&
+                                                                int.TryParse(line[9..], out int id))
+                                                           currentIds.Add(id);
                                                        else
                                                            Append(line);
                                                    });
@@ -114,11 +188,13 @@ public sealed partial class MainWindow
             image.EndInit();
             image.Freeze();
             _image.Source = image;
+            ShowPreviewClasses(currentIds);
             _previewInfo.Text =
                 $"{_previewIndex+1}/{_previewFiles.Count}  {Path.GetFileName(file)}  | 对象：{count} | {(File.Exists(a["label"])?"已找到标注":"未找到标签")}";
         }
         catch (Exception ex)
         {
+            ShowPreviewClasses(Array.Empty<int>());
             _previewInfo.Text = $"{_previewIndex+1}/{_previewFiles.Count}  {Path.GetFileName(file)}  {ex.Message}";
             Append(ex.Message, true);
         }

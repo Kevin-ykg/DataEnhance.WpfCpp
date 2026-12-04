@@ -3,12 +3,18 @@
 #include <cmath>
 #include <cwctype>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
+#include <opencv2/core/utils/logger.hpp>
 #include <set>
 #include <sstream>
 #include <system_error>
+#include <wincodec.h>
 #include <windows.h>
+#include <wrl/client.h>
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "ole32.lib")
 namespace ds
 {
 std::string utf8(const std::wstring &s)
@@ -144,6 +150,16 @@ Task task(const Args &a)
     throw std::runtime_error("Invalid task");
 }
 // Read compressed bytes with a filesystem path first: cv::imread on Windows may not handle Unicode paths.
+void configureOpenCv()
+{
+    // The application uses bounded outer process parallelism. Avoid optional
+    // backend probing and nested pools; retain real OpenCV warnings/errors.
+    _putenv_s("OPENCV_PARALLEL_PRIORITY_ONETBB", "0");
+    _putenv_s("OPENCV_PARALLEL_PRIORITY_TBB", "0");
+    _putenv_s("OPENCV_PARALLEL_PRIORITY_OPENMP", "0");
+    cv::utils::logging::setLogLevel(cv::utils::logging::LOG_LEVEL_WARNING);
+    cv::setNumThreads(1);
+}
 cv::Mat readImage(const fs::path &p)
 {
     auto size = fs::file_size(p);
@@ -157,6 +173,55 @@ cv::Mat readImage(const fs::path &p)
     if (img.empty())
         throw std::runtime_error("Invalid image");
     return img;
+}
+
+// Windows Imaging Component metadata is far cheaper than decoding RGB pixels.
+// COM and the decoder factory are initialized once, then each frame is released.
+cv::Size readImageSize(const fs::path &p)
+{
+    using Microsoft::WRL::ComPtr;
+    struct Reader
+    {
+        bool uninit = false;
+        ComPtr<IWICImagingFactory> factory;
+        Reader()
+        {
+            HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            uninit = SUCCEEDED(hr);
+            if (uninit || hr == RPC_E_CHANGED_MODE)
+                CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+        }
+        ~Reader()
+        {
+            factory.Reset();
+            if (uninit)
+                CoUninitialize();
+        }
+    };
+    thread_local Reader reader;
+    auto bytes = fs::file_size(p);
+    if (bytes == 0 || bytes > 1024ull * 1024 * 1024)
+        throw std::runtime_error("Invalid/oversized image file");
+    if (reader.factory)
+    {
+        ComPtr<IWICBitmapDecoder> decoder;
+        ComPtr<IWICBitmapFrameDecode> frame;
+        UINT w = 0, h = 0;
+        if (SUCCEEDED(reader.factory->CreateDecoderFromFilename(p.c_str(), nullptr, GENERIC_READ,
+                                                                WICDecodeMetadataCacheOnDemand, &decoder)) &&
+            SUCCEEDED(decoder->GetFrame(0, &frame)) && SUCCEEDED(frame->GetSize(&w, &h)) && w > 0 && h > 0 &&
+            w <= INT_MAX && h <= INT_MAX)
+            return {static_cast<int>(w), static_cast<int>(h)};
+    }
+    // Unsupported or invalid headers go through the existing decoder/error path.
+    return readImage(p).size();
+}
+
+bool isJpeg(const fs::path &p)
+{
+    std::ifstream f(p, std::ios::binary);
+    unsigned char magic[2]{};
+    return bool(f.read(reinterpret_cast<char *>(magic), 2)) && magic[0] == 0xff && magic[1] == 0xd8;
 }
 void writeImage(const fs::path &p, const cv::Mat &image)
 {
@@ -580,7 +645,8 @@ std::string labelText(const Labels &labels, cv::Size sz, Task t, bool angleForma
     }
     return s.str();
 }
-void savePair(const fs::path &image, const fs::path &label, const cv::Mat &img, const std::string &text)
+static void commitPair(const fs::path &image, const fs::path &label, const std::string &text,
+                       const std::function<void(const fs::path &)> &write)
 {
     if (fs::exists(image) || fs::exists(label))
         throw std::runtime_error("Output already exists: " + utf8(image.filename().wstring()));
@@ -590,7 +656,7 @@ void savePair(const fs::path &image, const fs::path &label, const cv::Mat &img, 
     bool moved = false;
     try
     {
-        writeImage(ti, img);
+        write(ti);
         writeText(tl, text);
         fs::rename(ti, image);
         moved = true;
@@ -605,6 +671,20 @@ void savePair(const fs::path &image, const fs::path &label, const cv::Mat &img, 
             fs::remove(image, ec);
         throw;
     }
+}
+
+void savePair(const fs::path &image, const fs::path &label, const cv::Mat &img, const std::string &text)
+{
+    commitPair(image, label, text, [&](const fs::path &tmp) { writeImage(tmp, img); });
+}
+
+// Preserve the original JPEG bitstream instead of wasting time and quality on re-encoding.
+void copyImagePair(const fs::path &source, const fs::path &image, const fs::path &label, const std::string &text)
+{
+    commitPair(image, label, text, [&](const fs::path &tmp) {
+        if (!fs::copy_file(source, tmp, fs::copy_options::overwrite_existing))
+            throw std::runtime_error("Image copy failed");
+    });
 }
 std::vector<fs::path> images(const fs::path &dir)
 {

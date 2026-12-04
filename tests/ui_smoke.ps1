@@ -1,4 +1,4 @@
-$ErrorActionPreference='Stop'
+﻿$ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
 $run=Join-Path $PSScriptRoot ('ui_'+(Get-Date -Format 'yyyyMMdd_HHmmss_fff'))
 $images="$run\images";$labels="$run\labels";$oi="$run\out_images";$ol="$run\out_labels"
@@ -40,7 +40,16 @@ try{
     $log=Get-ChildItem "$root\release\logs" -Filter '*_Det_tile.log' | Sort-Object LastWriteTime -Descending|Select-Object -First 1
     $text=Get-Content $log.FullName -Raw -Encoding UTF8
     if($text-notmatch'失败：b' -or $text-notmatch'成功 2，失败 1'){throw "Batch summary mismatch: $text"}
-    Set-Content "$run\results.txt" $text -Encoding UTF8
+    $start=Find '开始裁切' ([Windows.Automation.ControlType]::Button)
+if($start.Current.IsEnabled){throw 'Finished action must be disabled'}
+SetField '水平重叠 (px)' '0'
+if($start.Current.IsEnabled){throw 'Changing numeric parameters alone must not unlock action'}
+$reloaded="$run\new_out_images";New-Item -ItemType Directory -Path $reloaded|Out-Null
+SetField '输出图像目录' $reloaded
+Start-Sleep -Milliseconds 250
+$start=Find '开始裁切' ([Windows.Automation.ControlType]::Button)
+if(!$start.Current.IsEnabled){throw 'Path change must unlock completed action'}
+Set-Content "$run\results.txt" ($text+"`nCompleted action disabled; numeric edit did not unlock; path edit unlocked.") -Encoding utf8
     Write-Host "WPF UI / two parallel workers / fault recovery PASS: $run"
 }finally{
     if(!$p.HasExited){$null=$p.CloseMainWindow();$null=$p.WaitForExit(2000);if(!$p.HasExited){Stop-Process -Id $p.Id}}

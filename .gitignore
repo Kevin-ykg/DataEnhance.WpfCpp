@@ -1,4 +1,4 @@
-# Visual Studio and generated files
+﻿# Visual Studio and generated files
 /.vs/
 /build/
 /artifacts/
@@ -25,3 +25,4 @@
 /tests/bench_*/
 /tests/layout_*/
 /tests/debug_/
+*.batch

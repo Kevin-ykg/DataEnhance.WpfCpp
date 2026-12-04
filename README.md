@@ -1,4 +1,4 @@
-# DataEnhance.WpfCpp · 数据标注增强与格式转换
+﻿# DataEnhance.WpfCpp · 数据标注增强与格式转换
 
 统一的 Det / Seg / Obb 工业视觉数据集处理工具，采用 **C++17 + OpenCV / HALCON + C# WPF**。
 单一主界面完成标注转换、图像裁切、数据增强、标注可视化，处理进程与界面隔离，支持中文路径和批量容错。
@@ -25,10 +25,10 @@ Release 默认发布到 release/DataEnhance.exe；Debug 主程序在 artifacts/a
 | Obb | class_id x1 y1 ... x4 y4 或 class_id cx cy w h angle（rad / deg） |
 
 - HALCON DL dataset .hdict 与 YOLO 双向转换（包含类别信息）。
-- 滑动窗口裁切、自动覆盖边缘、黑边补齐、最小面积过滤。
+- 滑动窗口裁切：直接设置水平/垂直重叠像素，自动覆盖边缘、黑边补齐、最小面积过滤。
 - 旋转、透视、平移、翻转、亮度、对比度、高斯噪声、Cutout 八种增强。
 - 当前图像标注预览、键盘/按钮导航、单张预览和跳转。
-- 1～4 个逐图处理进程、错误日志、停止任务、输出冲突保护。
+- 裁切 1～4 个处理进程（默认2），增强 1～16 个处理进程（默认8，实际不超过可用逻辑CPU数），保留逐文件容错、停止和输出冲突保护。
 - WPF 启动自动适应显示器工作区，支持系统 DPI、滚动功能页与可折叠日志。
 
 ## 开发文档
@@ -43,7 +43,7 @@ Release 默认发布到 release/DataEnhance.exe；Debug 主程序在 artifacts/a
 ## 项目结构
 
     DataEnhance.sln                 # VS 统一解决方案（无需先生成 CMake）
-    app/                            # DataEnhance WPF 主程序
+    app/                            # WPF：MainWindow.xaml、Controls、代码-behind
     native/
       VisionCore.vcxproj            # 共享几何、图像 I/O 和标签核心
       VisionWorker.vcxproj          # 裁切、增强、预览

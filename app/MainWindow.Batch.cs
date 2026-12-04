@@ -82,6 +82,9 @@ public sealed partial class MainWindow
         if (op == "import")
         {
             a["classes"] = RequireFile(a["classes"]);
+            if (!a["classes"].EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("类别信息文件必须为 JSON 格式（class_info.json）。");
+            ValidateClassInfo(a["classes"]);
             a["output"] = FullOutput(a["output"]);
             if (!a["output"].EndsWith(".hdict", StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("输出文件扩展名必须为 .hdict");
@@ -107,11 +110,15 @@ public sealed partial class MainWindow
                                                        StringComparison.OrdinalIgnoreCase))
                         throw new ArgumentException("递归处理时，输出目录不能位于输入目录内。");
         }
-        if (op == "tile" && (double.Parse(a["strideX"], CultureInfo.InvariantCulture) >
-                                 double.Parse(a["width"], CultureInfo.InvariantCulture) ||
-                             double.Parse(a["strideY"], CultureInfo.InvariantCulture) >
-                                 double.Parse(a["height"], CultureInfo.InvariantCulture)))
-            throw new ArgumentException("步长不能大于裁切尺寸，否则会漏掉区域。");
+        if (op == "tile")
+        {
+            int w = int.Parse(a["width"], CultureInfo.InvariantCulture),
+                h = int.Parse(a["height"], CultureInfo.InvariantCulture);
+            int ox = int.Parse(a["overlapX"], CultureInfo.InvariantCulture),
+                oy = int.Parse(a["overlapY"], CultureInfo.InvariantCulture);
+            if (ox >= w || oy >= h)
+                throw new ArgumentException("水平重叠必须小于裁切宽度，垂直重叠必须小于裁切高度。");
+        }
         if (op == "augment")
         {
             foreach (var k in new[] { "brightness", "contrast" })
@@ -124,6 +131,36 @@ public sealed partial class MainWindow
         }
         Directory.CreateDirectory(a["outImages"]);
         Directory.CreateDirectory(a["outLabels"]);
+    }
+    private static void ValidateClassInfo(string path) => ReadClassInfo(path);
+
+    private static Dictionary<int, string> ReadClassInfo(string path)
+    {
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+            var root = document.RootElement;
+            var ids = root.GetProperty("class_ids");
+            var names = root.GetProperty("class_names");
+            if (ids.ValueKind != System.Text.Json.JsonValueKind.Array ||
+                names.ValueKind != System.Text.Json.JsonValueKind.Array || ids.GetArrayLength() == 0 ||
+                ids.GetArrayLength() != names.GetArrayLength())
+                throw new ArgumentException("class_ids 与 class_names 必须是非空且等长的数组。");
+            var result = new Dictionary<int, string>();
+            for (int i = 0; i < ids.GetArrayLength(); i++)
+            {
+                if (!ids[i].TryGetInt32(out int v) || v < 0 || result.ContainsKey(v))
+                    throw new ArgumentException("class_ids 必须为非负、不重复的整数。");
+                if (names[i].ValueKind != System.Text.Json.JsonValueKind.String)
+                    throw new ArgumentException("class_names 必须为字符串数组。");
+                result.Add(v, names[i].GetString()!);
+            }
+            return result;
+        }
+        catch (Exception e)
+        {
+            throw new ArgumentException("类别信息 JSON 无效：" + e.Message, e);
+        }
     }
     // Keep a full disk log and a bounded, throttled UI tail. A log write failure is nonfatal.
     private void Append(string msg, bool force = false)
@@ -149,6 +186,13 @@ public sealed partial class MainWindow
             _visible.Dequeue();
         if (force || (DateTime.UtcNow - _lastPaint).TotalMilliseconds >= 120)
         {
+            try
+            {
+                _writer?.Flush();
+            }
+            catch (IOException)
+            { /* final dispose also flushes */
+            }
             _log.Text = string.Join(Environment.NewLine, _visible);
             _log.ScrollToEnd();
             _lastPaint = DateTime.UtcNow;
@@ -161,13 +205,17 @@ public sealed partial class MainWindow
         _task.IsEnabled = !busy;
         _obb.IsEnabled = !busy;
         _cancel.IsEnabled = busy;
+        RefreshAllActions();
     }
     // This method and all Lane continuations execute on the WPF dispatcher. Only the
     // external worker processes perform CPU-heavy work, so counters and UI state are serialized.
     private async Task Run(Page page, string op)
     {
-        if (_busy || _previewBusy)
+        if (_busy || _previewBusy || page.ExecutedTasks.Contains(TaskName))
             return;
+        string runTask = TaskName;
+        bool executed = false;
+        var timer = Stopwatch.StartNew();
         try
         {
             var a = Collect(page);
@@ -175,7 +223,7 @@ public sealed partial class MainWindow
             a["op"] = op;
             Directory.CreateDirectory(LogFolder);
             _currentLog = Path.Combine(LogFolder, $"{DateTime.Now:yyyyMMdd_HHmmss_fff}_{TaskName}_{op}.log");
-            _writer = new StreamWriter(_currentLog, false, new UTF8Encoding(false)) { AutoFlush = true };
+            _writer = new StreamWriter(_currentLog, false, new UTF8Encoding(false)) { AutoFlush = false };
             _cancelPath = Path.Combine(LogFolder, Guid.NewGuid() + ".cancel");
             a["cancel"] = _cancelPath;
             _visible.Clear();
@@ -183,10 +231,11 @@ public sealed partial class MainWindow
             _stopping = false;
             SetBusy(true);
             _status.Text = "处理进行中";
-            Append($"{TaskName} / {op}，日志：{_currentLog}", true);
+            Append($"{TaskName} / {op}，日志：{Path.GetFileName(_currentLog)}", true);
             int ok = 0, bad = 0, outputs = 0;
             if (op == "import" || op == "export")
             {
+                executed = true;
                 int exit = await WorkerClient.RunAsync("HalconWorker.exe", a,
                                                        line =>
                                                        {
@@ -217,86 +266,15 @@ public sealed partial class MainWindow
             }
             else
             {
-                bool recursive = a.GetValueOrDefault("recursive") == "1";
-                var files = await Task.Run(() => Files(a["images"], recursive));
+                var files = await Task.Run(() => Files(a["images"], a.GetValueOrDefault("recursive") == "1"));
                 if (files.Count == 0)
                     throw new ArgumentException("未找到支持的图像文件");
-                string Key(string file) => Path.ChangeExtension(Path.GetRelativePath(a["images"], file), null);
-                var duplicates = files.GroupBy(Key, StringComparer.OrdinalIgnoreCase)
-                                     .Where(g => g.Count() > 1)
-                                     .Select(g => g.Key)
-                                     .ToHashSet(StringComparer.OrdinalIgnoreCase);
-                var stemCounts =
-                    files.GroupBy(x => Path.GetFileNameWithoutExtension(x), StringComparer.OrdinalIgnoreCase)
-                        .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
-                int next = 0, completed = 0, limit = int.Parse(a["workers"], CultureInfo.InvariantCulture);
-                // Each lane owns at most one worker process. One bad file does not poison the remaining queue.
-                async Task Lane()
-                {
-                    while (!_stopping && next < files.Count)
-                    {
-                        int i = next++;
-                        string img = files[i], stem = Path.GetFileNameWithoutExtension(img), key = Key(img);
-                        _status.Text = $"已处理 {completed}/{files.Count}，并行上限 {limit}";
-                        try
-                        {
-                            if (duplicates.Contains(key))
-                                throw new IOException("同路径存在同名不同扩展图像，标签关联不明确");
-                            string relative = Path.GetDirectoryName(Path.GetRelativePath(a["images"], img)) ?? "";
-                            string label = Path.Combine(a["labels"], relative, stem + ".txt");
-                            // For recursive legacy datasets with a flat label directory, only allow unambiguous
-                            // fallback.
-                            if (recursive && !File.Exists(label) && relative.Length > 0)
-                            {
-                                var flat = Path.Combine(a["labels"], stem + ".txt");
-                                if (File.Exists(flat) && stemCounts[stem] == 1)
-                                    label = flat;
-                            }
-                            var b = new Dictionary<string, string>(a) { { "image", img }, { "label", label } };
-                            b["outImages"] = Path.Combine(a["outImages"], relative);
-                            b["outLabels"] = Path.Combine(a["outLabels"], relative);
-                            Directory.CreateDirectory(b["outImages"]);
-                            Directory.CreateDirectory(b["outLabels"]);
-                            int made = 0;
-                            int exit = await WorkerClient.RunAsync(
-                                "VisionWorker.exe", b,
-                                line =>
-                                {
-                                    if ((line.StartsWith("OK ") || line.StartsWith("PARTIAL ")) &&
-                                        int.TryParse(line[(line.IndexOf(' ') + 1)..], out int v))
-                                        made = v;
-                                    else
-                                        Append($"{key}: {line}");
-                                });
-                            outputs += made;
-                            if (exit == 0)
-                            {
-                                ok++;
-                                Append($"成功：{key}，输出 {made}");
-                            }
-                            else if (!_stopping)
-                            {
-                                bad++;
-                                Append($"失败：{key}（退出码 {exit}，已输出 {made} 对），继续下一文件。");
-                            }
-                        }
-                        catch (Exception e)
-                        {
-                            bad++;
-                            Append($"失败：{key}：{e.Message}");
-                        }
-                        completed++;
-                        _progress.Value = completed * 100.0 / files.Count;
-                        _status.Text = $"已处理 {completed}/{files.Count}，成功 {ok}，失败 {bad}";
-                    }
-                }
-                await Task.WhenAll(Enumerable.Range(0, Math.Min(limit, files.Count))
-                                       .Select(
-                                           _ => Lane()));
+                executed = true;
+                (ok, bad, outputs) = await RunImageBatches(a, files);
             }
             _status.Text = _stopping ? "已停止" : $"结束：成功 {ok}，失败 {bad}";
             Append(
-                $"{_status.Text}；{(op is "tile" or "augment"?$"输出 {outputs} 对图像/标签；":"")}详细日志保留在日志目录。",
+                $"{_status.Text}；{(op is "tile" or "augment"?$"输出 {outputs} 对图像/标签；":"")}耗时 {timer.Elapsed.TotalSeconds:F2} 秒；详细日志保留在日志目录。",
                 true);
         }
         catch (Exception e)
@@ -326,6 +304,8 @@ public sealed partial class MainWindow
                 }
             }
             _cancelPath = null;
+            if (executed)
+                page.ExecutedTasks.Add(runTask);
             SetBusy(false);
         }
     }

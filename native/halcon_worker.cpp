@@ -217,8 +217,14 @@ static int exportYolo(const Args &a, Task t)
             auto image = readImage(dir / file);
             auto l = clipped(fromDict(sample, t), t, {0, 0, float(image.cols), float(image.rows)}, 0);
             auto stem = file.stem().wstring();
-            savePair(dest / "images" / (stem + L".jpg"), dest / "labels" / (stem + L".txt"), image,
-                     labelText(l, image.size(), t, flag(a, L"angleOutput"), flag(a, L"degrees")));
+            auto outImage = dest / "images" / (stem + L".jpg");
+            auto outLabel = dest / "labels" / (stem + L".txt");
+            auto text = labelText(l, image.size(), t, flag(a, L"angleOutput"), flag(a, L"degrees"));
+            // Still decode to validate the original; skip only the unnecessary JPEG encoding.
+            if (isJpeg(dir / file))
+                copyImagePair(dir / file, outImage, outLabel, text);
+            else
+                savePair(outImage, outLabel, image, text);
             good++;
             line("FILE_OK " + name);
         }
@@ -368,10 +374,10 @@ static int importYolo(const Args &a, Task t)
             std::transform(key.begin(), key.end(), key.begin(), ::towlower);
             if (!used.insert(key).second)
                 throw std::runtime_error("Duplicate image stem");
-            auto im = readImage(file);
-            auto l = clipped(readLabels(labels / (file.stem().wstring() + L".txt"), im.size(), t, flag(a, L"degrees"),
+            auto sz = flag(a, L"fastSize", false) ? readImageSize(file) : readImage(file).size();
+            auto l = clipped(readLabels(labels / (file.stem().wstring() + L".txt"), sz, t, flag(a, L"degrees"),
                                         flag(a, L"missingEmpty")),
-                             t, {0, 0, float(im.cols), float(im.rows)}, 0);
+                             t, {0, 0, float(sz.width), float(sz.height)}, 0);
             for (auto &q : l)
                 if (!allowed.count(q.id))
                     throw std::runtime_error("Class ID absent from class_info.json");
@@ -421,7 +427,7 @@ int wmain(int argc, wchar_t **argv)
     {
         auto a = args(argc, argv);
         waitForNativeDebugger(a);
-        cv::setNumThreads(1);
+        configureOpenCv();
         SetSystem("clip_region", "false");
         auto t = task(a);
         auto op = get(a, L"op");

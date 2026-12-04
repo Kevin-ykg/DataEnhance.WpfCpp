@@ -34,4 +34,19 @@ $si="$run\smallstride_images";$sl="$run\smallstride_labels";New-Item -ItemType D
 Run $worker @('task','Det','op','tile','image',$img,'label',$label,'outImages',$si,'outLabels',$sl,'width','40','height','40','minArea','1')
 Assert ((Get-ChildItem $si -File).Count -eq 6) 'omitted stride defaults to no more than tile size'
 Run $worker @('task','Det','op','preview','image',$img,'label',$label,'preview',"$run\invalid_flag.png",'missingEmpty','oops') $false
+$oi="$run\overlap_images";$ol="$run\overlap_labels";New-Item -ItemType Directory -Path $oi,$ol|Out-Null
+Run $worker @('task','Det','op','tile','image',$img,'label',$label,'outImages',$oi,'outLabels',$ol,'width','40','height','40','overlapX','10','overlapY','10','minArea','1')
+Assert ((Test-Path "$ol\img_x30_y0.txt") -or (Test-Path "$ol\img_x30_y0_empty.txt")) 'overlap 10 means stride 30'
+Run $worker @('task','Det','op','tile','image',$img,'label',$label,'outImages',$oi,'outLabels',$ol,'width','40','height','40','overlapX','40') $false
+# Explicit chunk contains valid, corrupted, valid. Same process must complete the latter.
+$oi="$run\chunk_images";$ol="$run\chunk_labels";New-Item -ItemType Directory -Path $oi,$ol|Out-Null
+$manifest="$run\chunk.batch";$rows=@("0`t$ii\a.png`t$il\a.txt`t$oi`t$ol","1`t$ii\b.jpg`t$il\b.txt`t$oi`t$ol","2`t$ii\c.JPG`t$il\c.txt`t$oi`t$ol")
+[IO.File]::WriteAllLines($manifest,$rows,[Text.UTF8Encoding]::new($false))
+$out=& $worker task Det op tile manifest $manifest width 100 height 80 overlapX 0 overlapY 0 minArea 1 2>&1
+Assert ($LASTEXITCODE-eq0) 'batch worker normal error isolation'
+Assert (($out -join "`n") -match 'FILE_RESULT 1 ERROR' -and ($out -join "`n") -match 'FILE_RESULT 2 OK') 'per-file result protocol'
+Assert (Test-Path "$ol\c_x0_y0.txt") 'chunk continued'
+Run $halcon @('task','Det','op','import','images',$ii,'labels',$il,'classes',"$run\classes.json",'output',"$run\fast.hdict",'fastSize','1')
+Run $halcon @('task','Det','op','export','hdict',"$run\fast.hdict",'output',"$run\fast_export")
+Assert ((Get-ChildItem "$run\fast_export\labels" -File).Count-eq2) 'fast dimensions still rejects invalid header'
 Write-Host "EDGE CHECKS PASSED: $run"

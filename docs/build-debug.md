@@ -15,6 +15,10 @@
 也可按环境变量 OPENCV_ROOT、HALCONROOT 或 MSBuild 属性配置。
 本机配置不提交到 Git。
 
+## 查看与编辑真实 XAML 界面
+
+在解决方案资源管理器展开 DataEnhance → MainWindow.xaml，即可用 XAML 编辑器或设计器查看所有五个功能页，展开文件可看到 MainWindow.xaml.cs。Controls 目录中的 PathField.xaml、NumberField.xaml 为公共输入组件。不要编辑生成的 obj/*.g.cs。
+
 ## VS F5 调试管理代码
 
 1. 打开根目录 DataEnhance.sln，不需要先执行 CMake。
@@ -36,7 +40,7 @@
 
 裁切命令参数（目录按本机修改，输出目录先创建）：
 
-    op tile task Det image "C:\test\images\a.png" label "C:\test\labels\a.txt" outImages "C:\test\out_images" outLabels "C:\test\out_labels" width 640 height 640 strideX 600 strideY 600 minArea 1
+    op tile task Det image "C:\test\images\a.png" label "C:\test\labels\a.txt" outImages "C:\test\out_images" outLabels "C:\test\out_labels" width 640 height 640 overlapX 40 overlapY 40 minArea 1
 
 预览命令参数：
 
@@ -74,3 +78,6 @@ WPF 调试器并不会自动附加到新启动的 native worker。为便于短�
 - 找不到 HALCON DLL：核对 HALCONROOT 和 PATH（HALCON 的 bin/x64-win64）。
 - LNK1101：MSPDB140.DLL 版本错误。当前自动化环境曾遇到 Debug 链接器生成 PDB 时的此错误；项目仍保留 Debug 的 /Z7、/DEBUG:FULL 和非增量链接设置，通常应从正常 VS 开发环境检查/修复一致的 MSVC 安装后重试。若运行时测试需要临时绕开 PDB 生成，执行 .\build.ps1 -Configuration Debug -NoNativeSymbols（即 NativeDebugSymbols=false），仅用于环境诊断，不是实际断点调试配置。
 - 断点空心：确认是 Debug 子进程、已附加正确的 PID，VS“模块”窗口中符号已加载。
+
+- C4864：OpenCV 4.12.0 的 mat.inl.hpp 第591行存在依赖模板名称的语法兼容警告。项目在 core.hpp 内仅对 OpenCV include 范围抑制 C4864，保持本项目 /W4 及其他告警；不修改共享 OpenCV SDK、不关闭标准一致性检查。
+- 2026-12-04 16:38 用户实际 VS Debug x64 全部重新生成成功，并确认 VisionWorker.pdb、HalconWorker.pdb 已生成。此前自动化环境的 LNK1101 不代表用户正常 IDE 构建仍有问题。
