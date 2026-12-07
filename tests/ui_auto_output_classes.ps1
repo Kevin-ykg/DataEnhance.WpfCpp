@@ -76,6 +76,23 @@ try{
     SetField '原始图像目录' "$dataset\images_crop"
     AssertField '输出图像目录' '';AssertField '输出标签目录' ''
     AssertText '自动输出目录与原始数据冲突'
+    # A parent directory as label input would contain the auto-generated image output.
+    SetField '原始图像目录' $images
+    SetField '原始标签目录' $dataset
+    AssertField '输出图像目录' '';AssertField '输出标签目录' ''
+    SetField '原始标签目录' $otherLabels
+    $junction="$run\junction_images"
+    $junctionCreated=$false
+    try {
+        New-Item -ItemType Junction -Path $junction -Target $images -ErrorAction Stop | Out-Null
+        $junctionCreated=$true
+    } catch {
+        Write-Warning "Junction fixture unavailable; skipping junction check: $_"
+    }
+    if($junctionCreated){
+        SetField '原始图像目录' $junction
+        AssertField '输出图像目录' '';AssertField '输出标签目录' ''
+    }
     SelectTab '数据增强'
     SetField '原始图像目录' $images;SetField '原始标签目录' $labels
     AssertField '输出图像目录' "$dataset\images_aug";AssertField '输出标签目录' "$dataset\labels_aug"

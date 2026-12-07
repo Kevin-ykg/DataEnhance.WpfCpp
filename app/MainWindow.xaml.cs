@@ -12,6 +12,10 @@ public sealed partial class MainWindow : Window
     private readonly List<string> _previewFiles = new();
     private int _previewIndex;
     private bool _busy, _stopping, _previewBusy;
+    private Page? _activePage;
+    private bool CanBrowseDuringBatch => !_busy || _activePage == _pages.GetValueOrDefault("tile") ||
+                                         _activePage == _pages.GetValueOrDefault("augment");
+    private bool CanPreview => CanBrowseDuringBatch && !_previewBusy;
     private string? _cancelPath;
     private StreamWriter? _writer;
     private string? _currentLog;
@@ -29,6 +33,7 @@ public sealed partial class MainWindow : Window
 
     private sealed class Page
     {
+        public readonly List<UIElement> Inputs = new();
         public readonly Dictionary<string, TextBox> Fields = new();
         public readonly Dictionary<string, CheckBox> Checks = new();
         public readonly Dictionary<string, (double Min, double Max, bool Int)> Rules = new();
@@ -64,7 +69,7 @@ public sealed partial class MainWindow : Window
         SizeChanged += (_, _) => ApplyResponsiveLayout();
         PreviewKeyDown += async (_, e) =>
         {
-            if (_tabs.SelectedIndex == 4 && !_busy && !_previewBusy && Keyboard.FocusedElement is not TextBox &&
+            if (_tabs.SelectedIndex == 4 && CanPreview && Keyboard.FocusedElement is not TextBox &&
                 (e.Key == Key.A || e.Key == Key.D || e.Key == Key.Left || e.Key == Key.Right))
             {
                 e.Handled = true;
@@ -105,6 +110,9 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            _stopping = false;
+            _cancel.IsEnabled = true;
+            _status.Text = "停止请求失败，请重试";
             Append("停止标记写入失败：" + ex.Message, true);
         }
     }
@@ -138,7 +146,7 @@ public sealed partial class MainWindow : Window
     private async void NextPreview_Click(object sender, RoutedEventArgs e) => await MovePreview(1);
     private async void JumpPreview_Click(object sender, RoutedEventArgs e)
     {
-        if (_busy || _previewBusy)
+        if (!CanPreview)
             return;
         if (int.TryParse(_jumpIndex.Text, out int n) && n >= 1 && n <= _previewFiles.Count)
         {

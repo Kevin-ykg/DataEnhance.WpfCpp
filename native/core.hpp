@@ -38,6 +38,7 @@ std::string utf8(const std::wstring &s);
 std::wstring wide(const std::string &s);
 std::string readText(const fs::path &p);
 void writeText(const fs::path &p, const std::string &s);
+fs::path uniqueTemporaryPath(const fs::path &destination);
 Args args(int argc, wchar_t **argv);
 std::wstring get(const Args &a, const std::wstring &k, const std::wstring &def = L"");
 double number(const Args &a, const std::wstring &k, double def, double lo, double hi);

@@ -645,14 +645,21 @@ std::string labelText(const Labels &labels, cv::Size sz, Task t, bool angleForma
     }
     return s.str();
 }
+fs::path uniqueTemporaryPath(const fs::path &destination)
+{
+    GUID id{};
+    wchar_t token[40]{};
+    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, token, 40))
+        throw std::runtime_error("Cannot generate temporary file name");
+    return destination.parent_path() /
+           (destination.stem().wstring() + L".partial-" + token + destination.extension().wstring());
+}
 static void commitPair(const fs::path &image, const fs::path &label, const std::string &text,
                        const std::function<void(const fs::path &)> &write)
 {
     if (fs::exists(image) || fs::exists(label))
         throw std::runtime_error("Output already exists: " + utf8(image.filename().wstring()));
-    auto ti = image.parent_path() / (image.stem().wstring() + L".partial" + image.extension().wstring());
-    auto tl = label;
-    tl += L".partial";
+    auto ti = uniqueTemporaryPath(image), tl = uniqueTemporaryPath(label);
     bool moved = false;
     try
     {

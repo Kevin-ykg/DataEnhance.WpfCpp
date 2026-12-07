@@ -82,27 +82,30 @@ public sealed partial class MainWindow
         _classInfoStatus.Text = _previewClassSource;
     }
 
-    // Lock the task selector and tabs before scanning a directory, not only before
-    // showing the image. This prevents the task or path from changing mid-enumeration.
+    // Lock only preview inputs while rendering; preserve any running batch's state.
     private void SetPreviewBusy(bool busy)
     {
         _previewBusy = busy;
-        _task.IsEnabled = !busy;
-        _obb.IsEnabled = !busy;
-        _tabs.IsEnabled = !busy;
-        RefreshAllActions();
+        UpdateInteractionState();
+    }
+
+    private static bool IsWorkerTemporaryImage(string path)
+    {
+        string stem = Path.GetFileNameWithoutExtension(path);
+        int marker = stem.LastIndexOf(".partial-", StringComparison.OrdinalIgnoreCase);
+        return marker >= 0 && Guid.TryParse(stem[(marker + 9)..], out _);
     }
 
     private async Task LoadPreview()
     {
-        if (_busy || _previewBusy)
+        if (!CanPreview)
             return;
         SetPreviewBusy(true);
         try
         {
             var a = Collect(_pages["preview"]);
             RequireDir(a["labels"]);
-            var files = string.IsNullOrWhiteSpace(a["single"]) ? await Task.Run(() => Files(RequireDir(a["images"])))
+            var files = string.IsNullOrWhiteSpace(a["single"]) ? await Task.Run(() => Files(RequireDir(a["images"])).Where(f => !IsWorkerTemporaryImage(f)).ToList())
                                                                : new List<string> { RequireFile(a["single"]) };
             _previewFiles.Clear();
             _previewFiles.AddRange(files);
@@ -126,7 +129,7 @@ public sealed partial class MainWindow
 
     private async Task MovePreview(int delta)
     {
-        if (_busy || _previewBusy || _previewFiles.Count == 0)
+        if (!CanPreview || _previewFiles.Count == 0)
             return;
         int next = Math.Clamp(_previewIndex + delta, 0, _previewFiles.Count - 1);
         if (next == _previewIndex)
@@ -137,7 +140,7 @@ public sealed partial class MainWindow
 
     private async Task ShowPreview()
     {
-        if (_busy || _previewBusy || _previewFiles.Count == 0)
+        if (!CanPreview || _previewFiles.Count == 0)
             return;
         SetPreviewBusy(true);
         try
@@ -163,6 +166,7 @@ public sealed partial class MainWindow
             a["op"] = "preview";
             a["image"] = file;
             a["label"] = Path.Combine(a["labels"], Path.GetFileNameWithoutExtension(file) + ".txt");
+            bool ambiguous = await Task.Run(() => CheckAnnotationType(a["label"], a["task"]));
             a["preview"] = temp;
             a["missingEmpty"] = "1";
             int count = 0;
@@ -177,7 +181,7 @@ public sealed partial class MainWindow
                                                                 int.TryParse(line[9..], out int id))
                                                            currentIds.Add(id);
                                                        else
-                                                           Append(line);
+                                                           Append("[预览] " + line);
                                                    });
             if (exit != 0)
                 throw new IOException("预览失败；见日志");
@@ -191,6 +195,15 @@ public sealed partial class MainWindow
             ShowPreviewClasses(currentIds);
             _previewInfo.Text =
                 $"{_previewIndex+1}/{_previewFiles.Count}  {Path.GetFileName(file)}  | 对象：{count} | {(File.Exists(a["label"])?"已找到标注":"未找到标签")}";
+            if (ambiguous)
+                _previewInfo.Text += " | " + FourPointNotice;
+        }
+        catch (AnnotationTypeMismatchException ex)
+        {
+            ShowPreviewClasses(Array.Empty<int>());
+            _previewInfo.Text = ex.Message;
+            Append(ex.Message, true);
+            MessageBox.Show(ex.Message, "标注类型检查", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
         catch (Exception ex)
         {

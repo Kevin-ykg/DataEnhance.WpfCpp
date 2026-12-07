@@ -13,8 +13,8 @@ static std::vector<int> positions(int size, int tile, int step)
 {
     std::vector<int> r;
     int end = std::max(0, size - tile);
-    for (int i = 0; i < end; i += step)
-        r.push_back(i);
+    for (int64_t i = 0; i < end; i += step)
+        r.push_back(static_cast<int>(i));
     r.push_back(end);
     return r;
 }
@@ -41,9 +41,13 @@ static int tile(const Args &a, fs::path src, const cv::Mat &img, const Labels &l
                                          : h - integer(a, L"overlapY", 0, 0, h - 1);
     double min = number(a, L"minArea", 100, 0, 1e9);
     bool keep = flag(a, L"keepEmpty", true), angle = flag(a, L"angleOutput"), partial = flag(a, L"keepPartial", true);
-    auto xs = positions(img.cols, w, sx), ys = positions(img.rows, h, sy);
-    if (xs.size() * ys.size() > 1000000)
+    auto axisCount = [](int size, int tile, int step) -> int64_t {
+        int64_t end = std::max(0, size - tile);
+        return (end + step - 1) / step + 1;
+    };
+    if (axisCount(img.cols, w, sx) * axisCount(img.rows, h, sy) > 1000000)
         throw std::runtime_error("Too many tiles: increase stride");
+    auto xs = positions(img.cols, w, sx), ys = positions(img.rows, h, sy);
     int &count = produced;
     count = 0;
     try
@@ -287,6 +291,28 @@ static int processFile(const Args &a, int &produced)
     auto t = task(a);
     bool deg = flag(a, L"degrees");
     fs::path src = get(a, L"image");
+    // Cropped negative samples already named *_empty are never augmented.
+    // If retained, preserve the original bytes and filename as one image/label pair.
+    if (op == L"augment")
+    {
+        auto stem = src.stem().wstring();
+        std::transform(stem.begin(), stem.end(), stem.begin(), ::towlower);
+        if (stem.size() >= 6 && stem.compare(stem.size() - 6, 6, L"_empty") == 0)
+        {
+            if (!flag(a, L"keepEmpty", true))
+                return 0;
+            fs::path label = get(a, L"label");
+            bool missing = flag(a, L"missingEmpty");
+            readLabels(label, readImageSize(src), t, deg, missing);
+            auto text = fs::exists(label) ? readText(label) : std::string{};
+            checkCancel(a);
+            copyImagePair(src, fs::path(get(a, L"outImages")) / src.filename(),
+                          fs::path(get(a, L"outLabels")) / (src.stem().wstring() + L".txt"), text);
+            produced = 1;
+            line("INFO retained original _empty image: " + utf8(src.filename().wstring()));
+            return produced;
+        }
+    }
     auto img = readImage(src);
     auto labels = readLabels(get(a, L"label"), img.size(), t, deg, flag(a, L"missingEmpty"));
     if (op == L"tile")

@@ -181,6 +181,51 @@ static void progress(Hlong i, Hlong n)
 {
     line("PROGRESS " + std::to_string(i) + " " + std::to_string(n));
 }
+static bool hasKey(const HTuple &sample, const char *key)
+{
+    HTuple exists;
+    GetDictParam(sample, "key_exists", key, &exists);
+    return exists.Length() && exists[0].I() != 0;
+}
+static const char *taskName(Task t)
+{
+    return t == Task::Det ? "Det" : t == Task::Seg ? "Seg" : "Obb";
+}
+// Masks are accompanied by rectangle1 boxes in HALCON Seg datasets.
+// Check types before exporting any image/label pairs to avoid partial conversions.
+static bool checkSampleTypes(const Args &a, const HTuple &samples, Task selected)
+{
+    for (Hlong i = 0; i < samples.Length(); ++i)
+    {
+        checkCancel(a);
+        HTuple sample = samples[i];
+        try
+        {
+            if (!hasKey(sample, "bbox_label_id") || !dict(sample, "bbox_label_id").Length())
+                continue;
+            const bool mask = hasKey(sample, "mask");
+            const bool obb = hasKey(sample, "bbox_row") && hasKey(sample, "bbox_col") &&
+                             hasKey(sample, "bbox_length1") && hasKey(sample, "bbox_length2") &&
+                             hasKey(sample, "bbox_phi");
+            const bool det = hasKey(sample, "bbox_row1") && hasKey(sample, "bbox_col1") &&
+                             hasKey(sample, "bbox_row2") && hasKey(sample, "bbox_col2");
+            if (!mask && !obb && !det)
+                continue; // normal per-sample error handling diagnoses incomplete annotations
+            Task actual = mask ? Task::Seg : obb ? Task::Obb : Task::Det;
+            if (actual != selected)
+            {
+                line(std::string("TASK_MISMATCH ") + taskName(selected) + " " + taskName(actual) +
+                     " HALCON sample " + std::to_string(i + 1));
+                return false;
+            }
+        }
+        catch (const HException &)
+        {
+            // Leave broken samples to the existing per-sample error boundary.
+        }
+    }
+    return true;
+}
 // Read a dataset dictionary once and isolate each sample; output image/label pairs transactionally.
 static int exportYolo(const Args &a, Task t)
 {
@@ -193,6 +238,8 @@ static int exportYolo(const Args &a, Task t)
         dir = src.parent_path() / dir;
     if (!get(a, L"imageOverride").empty())
         dir = get(a, L"imageOverride");
+    if (!checkSampleTypes(a, samples, t))
+        return 1;
     fs::create_directories(dest / "images");
     fs::create_directories(dest / "labels");
     auto classPath = dest / "class_info.json";
@@ -406,7 +453,7 @@ static int importYolo(const Args &a, Task t)
     set(anno, "class_names", names);
     set(anno, "image_dir", (fs::absolute(dir).wstring() + L"/").c_str());
     set(anno, "samples", samples);
-    auto tmp = dest.parent_path() / (dest.stem().wstring() + L".partial.hdict");
+    auto tmp = uniqueTemporaryPath(dest);
     try
     {
         WriteDict(anno, tmp.c_str(), HTuple(), HTuple());

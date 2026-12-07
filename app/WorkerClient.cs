@@ -53,7 +53,7 @@ internal static class WorkerClient
             {
                 onLine(prefix + line);
                 if (++lines % 32 == 0)
-                    await Task.Yield();
+                    await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Background);
             }
         }
 

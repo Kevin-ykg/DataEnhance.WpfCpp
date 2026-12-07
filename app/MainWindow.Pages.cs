@@ -1,4 +1,4 @@
-﻿using System.IO;
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using DataEnhance.Controls;
@@ -28,6 +28,7 @@ public sealed partial class MainWindow
         if (node is PathField path)
         {
             string pathKey = (string)path.Tag;
+            page.Inputs.Add(path);
             page.Fields.Add(pathKey, path.Editor);
             path.PathReloaded += (_, _) =>
             {
@@ -43,16 +44,23 @@ public sealed partial class MainWindow
         if (node is NumberField number)
         {
             string key = (string)number.Tag;
+            page.Inputs.Add(number);
             page.Fields.Add(key, number.Editor);
             page.Rules.Add(key, (number.Minimum, number.Maximum, number.Whole));
             return;
         }
         if (node is CheckBox check && check.Tag is string checkKey)
+        {
+            page.Inputs.Add(check);
             page.Checks.Add(checkKey, check);
+        }
         else if (node is Button button && Equals(button.Tag, "start"))
             page.StartButton = button;
         else if (node is TextBlock text && Equals(text.Tag, "executionStatus"))
             page.ExecutionStatus = text;
+
+        if (op == "preview" && node is UIElement input && (node is Button || node is TextBox))
+            page.Inputs.Add(input);
 
         foreach (var child in LogicalTreeHelper.GetChildren(node))
             if (child is DependencyObject obj)
@@ -76,14 +84,8 @@ public sealed partial class MainWindow
                 throw new IOException("原始目录为磁盘根目录，无法自动生成同级输出目录。");
             string suffix = op == "tile" ? "crop" : "aug";
             string oi = Path.Combine(ip, "images_" + suffix), ol = Path.Combine(lp, "labels_" + suffix);
-            foreach (string output in new[] { oi, ol })
-                foreach (string input in new[] { img, lbl })
-                    if (Same(output, input) ||
-                        output.StartsWith(Path.TrimEndingDirectorySeparator(input) + Path.DirectorySeparatorChar,
-                                          StringComparison.OrdinalIgnoreCase))
-                        throw new IOException("自动输出目录与原始数据冲突，请手动指定不同的输出目录。");
-            if (Same(oi, ol))
-                throw new IOException("图像和标签输出目录必须分离。");
+            try { ValidateOutputDirectories(img, lbl, oi, ol); }
+            catch (Exception ex) { throw new IOException("自动输出目录与原始数据冲突或不安全：" + ex.Message, ex); }
             Directory.CreateDirectory(oi);
             Directory.CreateDirectory(ol);
             page.Fields["outImages"].Text = oi;
@@ -103,12 +105,33 @@ public sealed partial class MainWindow
             return;
         bool executed = page.ExecutedTasks.Contains(TaskName);
         page.StartButton.IsEnabled = !executed && !_busy && !_previewBusy;
-        page.StartButton.ToolTip = executed ? "已执行过。重新选择或修改路径后才能再次执行。" : null;
+        page.StartButton.ToolTip = _busy ? "已有任务在执行，请等待完成或停止后再启动。" :
+            executed ? "已执行过。重新选择或修改路径后才能再次执行。" : null;
         if (page.ExecutionStatus != null)
         {
-            page.ExecutionStatus.Text = executed ? "已执行 · 重新选择或修改文件路径后可再次执行" : "";
-            page.ExecutionStatus.Visibility = executed ? Visibility.Visible : Visibility.Collapsed;
+            bool running = _busy && ReferenceEquals(page, _activePage);
+            page.ExecutionStatus.Text = running ? "任务执行中 · 参数已锁定，可切换其他页面查看" :
+                executed ? "已执行 · 重新选择或修改文件路径后可再次执行" : "";
+            page.ExecutionStatus.Visibility = (running || executed) ? Visibility.Visible : Visibility.Collapsed;
         }
+    }
+
+    // Batch and preview are independent operations, but only one batch may run.
+    // Recompute the combined state whenever either operation starts or ends.
+    private void UpdateInteractionState()
+    {
+        _tabs.IsEnabled = CanBrowseDuringBatch;
+        _task.IsEnabled = !_busy && !_previewBusy;
+        _obb.IsEnabled = !_busy && !_previewBusy;
+        _cancel.IsEnabled = _busy && !_stopping;
+        foreach (var (key, page) in _pages)
+        {
+            bool locked = (_busy && ReferenceEquals(page, _activePage)) ||
+                          (_previewBusy && key == "preview");
+            foreach (UIElement input in page.Inputs)
+                input.IsEnabled = !locked;
+        }
+        RefreshAllActions();
     }
 
     private void RefreshAllActions()

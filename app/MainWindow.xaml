@@ -151,7 +151,7 @@
                     <StackPanel DockPanel.Dock="Bottom" Margin="10,0,10,4">
                         <TextBlock Tag="executionStatus" Style="{StaticResource BatchHelpText}" Margin="3,0" Visibility="Collapsed" />
                         <TextBlock Style="{StaticResource BatchHelpText}" Margin="3,4,3,0"
-                            Text="最小面积 (px²)：增强后目标有效标注面积，小于阈值则过滤该标注；空图按保留无标注图像选项处理。"/>
+                            Text="最小面积 (px²)：增强后目标有效标注面积，小于阈值则过滤该标注；勾选后原样复制 _empty 后缀图像及标签，不增强；普通图像增强后产生的空标注结果也按该选项保留。"/>
                         <TextBlock Style="{StaticResource BatchHelpText}" Margin="3,2,3,0"
                             Text="随机种子：控制随机增强结果的初始值。相同软件版本、源文件名、图像标注、种子和增强参数可复现结果；修改种子可产生不同增强样本。"/>
                         <Button Tag="start" Content="开始数据增强" Height="38" Margin="0,8,0,4" />
@@ -172,7 +172,7 @@
                                     <c:NumberField Tag="minArea" Title="最小面积 (px²)" Value="10" Minimum="0" Maximum="1000000000" Whole="false" />
                                     <c:NumberField Tag="seed" Title="随机种子" Value="42" Minimum="0" Maximum="2147483647" Whole="true" />
                                     <c:NumberField Tag="workers" Title="并行图像数 (1-16)" Value="8" Minimum="1" Maximum="16" Whole="true" />
-                                    <CheckBox Tag="keepEmpty" Content="保留无标注图像" IsChecked="true" />
+                                    <CheckBox Tag="keepEmpty" Content="保留 __empty 后缀图像（不增强）" AutomationProperties.Name="保留 _empty 后缀图像（不增强）" IsChecked="true" />
                                     <CheckBox Tag="missingEmpty" Content="缺失标签按负样本处理" IsChecked="false" />
                                     <CheckBox Tag="recursive" Content="递归扫描子目录" IsChecked="false" />
                                 </WrapPanel>

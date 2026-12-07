@@ -68,6 +68,13 @@ foreach($task in @('Det','Seg','Obb')){
         Exec-Worker $halcon @('task',$task,'op','export','hdict',$dest,'output',$ret) | Out-Null
         Assert (Test-Path "$ret\labels\测试图.txt") 'roundtrip label'
         Assert ((Get-Content "$ret\labels\测试图.txt").StartsWith('1 ')) 'roundtrip class id'
+        # Wrong HALCON task must stop before any output, including Seg's rectangle1 fallback.
+        foreach($wrong in @('Det','Seg','Obb') | Where-Object {$_ -ne $task}){
+            $wrongOut="$base\wrong_$wrong"
+            $result=Exec-Worker $halcon @('task',$wrong,'op','export','hdict',$dest,'output',$wrongOut) $false
+            Assert (($result -join "`n") -match "TASK_MISMATCH $wrong $task ") 'explicit task mismatch'
+            Assert (!(Test-Path $wrongOut)) 'mismatch prevents export output'
+        }
     }
     Write-Host "$task PASS"
 }

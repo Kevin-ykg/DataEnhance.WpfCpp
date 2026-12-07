@@ -56,6 +56,41 @@ public sealed partial class MainWindow
     private static bool Same(string a, string b) => string.Equals(Path.TrimEndingDirectorySeparator(a),
                                                                   Path.TrimEndingDirectorySeparator(b),
                                                                   StringComparison.OrdinalIgnoreCase);
+    // Compare whole path components, including volume roots. Reject reparse points
+    // rather than trusting a lexical comparison through junctions or symbolic links.
+    private static bool ContainsPath(string parent, string child)
+    {
+        if (Same(parent, child))
+            return true;
+        return child.StartsWith(Path.EndsInDirectorySeparator(parent) ? parent : parent + Path.DirectorySeparatorChar,
+                                StringComparison.OrdinalIgnoreCase);
+    }
+    private static bool Overlaps(string a, string b) => ContainsPath(a, b) || ContainsPath(b, a);
+    private static void RequirePlainPath(string path)
+    {
+        for (string? current = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)); current != null;
+             current = Path.GetDirectoryName(current))
+        {
+            try
+            {
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("不支持通过符号链接或目录联接处理数据：" + current);
+            }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+        }
+    }
+    private static void ValidateOutputDirectories(string images, string labels, string outImages, string outLabels)
+    {
+        foreach (string path in new[] { images, labels, outImages, outLabels })
+            RequirePlainPath(path);
+        foreach (string output in new[] { outImages, outLabels })
+            foreach (string input in new[] { images, labels })
+                if (Overlaps(output, input))
+                    throw new ArgumentException("输入和输出目录不能相同或互相包含：" + output);
+        if (Overlaps(outImages, outLabels))
+            throw new ArgumentException("图像和标签输出目录必须分离，不能互相包含。");
+    }
     private static List<string> Files(string dir, bool recursive = false) =>
         Directory
             .EnumerateFiles(dir, "*",
@@ -74,6 +109,9 @@ public sealed partial class MainWindow
             a["output"] = FullOutput(a["output"]);
             if (a["imageOverride"] != "")
                 a["imageOverride"] = RequireDir(a["imageOverride"]);
+            RequirePlainPath(a["output"]);
+            if (a["imageOverride"] != "" && Overlaps(a["imageOverride"], a["output"]))
+                throw new ArgumentException("导出目录不能与原始图像目录重叠。");
             Directory.CreateDirectory(a["output"]);
             return;
         }
@@ -90,26 +128,13 @@ public sealed partial class MainWindow
                 throw new ArgumentException("输出文件扩展名必须为 .hdict");
             if (File.Exists(a["output"]))
                 throw new IOException("输出文件已存在，请指定新文件名。");
+            RequirePlainPath(a["output"]);
             Directory.CreateDirectory(Path.GetDirectoryName(a["output"])!);
             return;
         }
         a["outImages"] = FullOutput(a["outImages"]);
         a["outLabels"] = FullOutput(a["outLabels"]);
-        foreach (var x in new[] { a["outImages"], a["outLabels"] })
-            foreach (var y in new[] { a["images"], a["labels"] })
-                if (Same(x, y))
-                    throw new ArgumentException("输出目录不能与输入目录相同。");
-        if (Same(a["outImages"], a["outLabels"]))
-            throw new ArgumentException("图像和标签输出目录必须分离。");
-        if (a.GetValueOrDefault("recursive") == "1")
-        {
-            foreach (var x in new[] { a["outImages"], a["outLabels"] })
-                foreach (var y in new[] { a["images"], a["labels"] })
-                    if (Path.GetFullPath(x).StartsWith(Path.TrimEndingDirectorySeparator(y) +
-                                                           Path.DirectorySeparatorChar,
-                                                       StringComparison.OrdinalIgnoreCase))
-                        throw new ArgumentException("递归处理时，输出目录不能位于输入目录内。");
-        }
+        ValidateOutputDirectories(a["images"], a["labels"], a["outImages"], a["outLabels"]);
         if (op == "tile")
         {
             int w = int.Parse(a["width"], CultureInfo.InvariantCulture),
@@ -198,14 +223,11 @@ public sealed partial class MainWindow
             _lastPaint = DateTime.UtcNow;
         }
     }
-    private void SetBusy(bool busy)
+    private void SetBusy(bool busy, Page? page = null)
     {
         _busy = busy;
-        _tabs.IsEnabled = !busy;
-        _task.IsEnabled = !busy;
-        _obb.IsEnabled = !busy;
-        _cancel.IsEnabled = busy;
-        RefreshAllActions();
+        _activePage = busy ? page : null;
+        UpdateInteractionState();
     }
     // This method and all Lane continuations execute on the WPF dispatcher. Only the
     // external worker processes perform CPU-heavy work, so counters and UI state are serialized.
@@ -229,17 +251,56 @@ public sealed partial class MainWindow
             _visible.Clear();
             _progress.Value = 0;
             _stopping = false;
-            SetBusy(true);
+            SetBusy(true, page);
             _status.Text = "处理进行中";
             Append($"{TaskName} / {op}，日志：{Path.GetFileName(_currentLog)}", true);
-            int ok = 0, bad = 0, outputs = 0;
+            int ok = 0, bad = 0, outputs = 0, skipped = 0;
+            List<string>? files = null;
+            if (op != "export")
+            {
+                _status.Text = "正在检查标注数据类型...";
+                files = await Task.Run(() => Files(a["images"], a.GetValueOrDefault("recursive") == "1"));
+                if (files.Count == 0)
+                    throw new ArgumentException("未找到支持的图像文件");
+                if (op == "augment" && a.GetValueOrDefault("keepEmpty") == "0")
+                {
+                    int total = files.Count;
+                    files = await Task.Run(() => files.Where(f => !Path.GetFileNameWithoutExtension(f)
+                        .EndsWith("_empty", StringComparison.OrdinalIgnoreCase)).ToList());
+                    skipped = total - files.Count;
+                    Append($"跳过 _empty 后缀图像：{skipped} 张，本次待增强 {files.Count} 张。", true);
+                    if (_stopping || files.Count == 0)
+                    {
+                        _status.Text = _stopping ? "已停止" : $"结束：全部 {skipped} 张图像已跳过，无需增强";
+                        _progress.Value = _stopping ? 0 : 100;
+                        Append(_status.Text, true);
+                        return;
+                    }
+                }
+                bool ambiguous = await Task.Run(() => CheckDatasetAnnotationTypes(a, files));
+                if (ambiguous)
+                    Append("提示：" + FourPointNotice, true);
+                if (_stopping)
+                {
+                    _status.Text = "已停止";
+                    Append("已停止标注类型检查，未开始处理。", true);
+                    return;
+                }
+            }
             if (op == "import" || op == "export")
             {
+                string? mismatch = null;
                 executed = true;
                 int exit = await WorkerClient.RunAsync("HalconWorker.exe", a,
                                                        line =>
                                                        {
-                                                           if (line.StartsWith("PROGRESS "))
+                                                           if (line.StartsWith("TASK_MISMATCH "))
+                                                           {
+                                                               var parts = line.Split(' ', 4);
+                                                               if (parts.Length == 4)
+                                                                   mismatch = AnnotationMismatch(parts[1], parts[2], parts[3]);
+                                                           }
+                                                           else if (line.StartsWith("PROGRESS "))
                                                            {
                                                                var n = line.Split(' ');
                                                                if (n.Length == 3 && int.TryParse(n[1], out int i) &&
@@ -258,6 +319,11 @@ public sealed partial class MainWindow
                                                                Append(line);
                                                            }
                                                        });
+                if (mismatch != null)
+                {
+                    executed = false;
+                    throw new ArgumentException(mismatch);
+                }
                 if (exit != 0 && !_stopping)
                 {
                     Append($"转换进程退出码：{exit}。请检查日志及输出文件。", true);
@@ -266,13 +332,10 @@ public sealed partial class MainWindow
             }
             else
             {
-                var files = await Task.Run(() => Files(a["images"], a.GetValueOrDefault("recursive") == "1"));
-                if (files.Count == 0)
-                    throw new ArgumentException("未找到支持的图像文件");
                 executed = true;
-                (ok, bad, outputs) = await RunImageBatches(a, files);
+                (ok, bad, outputs) = await RunImageBatches(a, files!);
             }
-            _status.Text = _stopping ? "已停止" : $"结束：成功 {ok}，失败 {bad}";
+            _status.Text = _stopping ? "已停止" : $"结束：成功 {ok}，失败 {bad}{(skipped > 0 ? $"，跳过 {skipped}" : "")}";
             Append(
                 $"{_status.Text}；{(op is "tile" or "augment"?$"输出 {outputs} 对图像/标签；":"")}耗时 {timer.Elapsed.TotalSeconds:F2} 秒；详细日志保留在日志目录。",
                 true);

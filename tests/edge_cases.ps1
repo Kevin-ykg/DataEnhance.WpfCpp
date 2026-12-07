@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference='Stop'
+$ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
 $run=Join-Path $PSScriptRoot ('edge_'+(Get-Date -Format 'yyyyMMdd_HHmmss_fff'))
 New-Item -ItemType Directory -Path $run | Out-Null
@@ -49,4 +49,20 @@ Assert (Test-Path "$ol\c_x0_y0.txt") 'chunk continued'
 Run $halcon @('task','Det','op','import','images',$ii,'labels',$il,'classes',"$run\classes.json",'output',"$run\fast.hdict",'fastSize','1')
 Run $halcon @('task','Det','op','export','hdict',"$run\fast.hdict",'output',"$run\fast_export")
 Assert ((Get-ChildItem "$run\fast_export\labels" -File).Count-eq2) 'fast dimensions still rejects invalid header'
+# A previous interrupted run's temporary files must not be overwritten or deleted.
+$oi="$run\safe_images";$ol="$run\safe_labels";New-Item -ItemType Directory -Path $oi,$ol|Out-Null
+Set-Content "$oi\img_x0_y0.partial.png" 'previous image' -Encoding utf8
+Set-Content "$ol\img_x0_y0.txt.partial" 'previous label' -Encoding utf8
+Run $worker @('task','Det','op','tile','image',$img,'label',$label,'outImages',$oi,'outLabels',$ol,'width','100','height','80','minArea','1')
+Assert ((Get-Content "$oi\img_x0_y0.partial.png") -eq 'previous image') 'existing image temporary file preserved'
+Assert ((Get-Content "$ol\img_x0_y0.txt.partial") -eq 'previous label') 'existing label temporary file preserved'
+$hash=(Get-FileHash "$oi\img_x0_y0.png").Hash
+Run $worker @('task','Det','op','tile','image',$img,'label',$label,'outImages',$oi,'outLabels',$ol,'width','100','height','80','minArea','1') $false
+Assert ((Get-FileHash "$oi\img_x0_y0.png").Hash -eq $hash) 'existing committed image preserved'
+# Extreme overlap must be rejected before allocating position arrays or writing files.
+$large="$run\large.png";$b=[Drawing.Bitmap]::new(1100,1100)
+try{$b.Save($large,[Drawing.Imaging.ImageFormat]::Png)}finally{$b.Dispose()}
+$oi="$run\limit_images";$ol="$run\limit_labels";New-Item -ItemType Directory -Path $oi,$ol|Out-Null
+Run $worker @('task','Det','op','tile','image',$large,'label',$label,'outImages',$oi,'outLabels',$ol,'width','2','height','2','strideX','1','strideY','1','minArea','1') $false
+Assert ((Get-ChildItem $oi,$ol -File).Count -eq 0) 'excessive tile count produces no files'
 Write-Host "EDGE CHECKS PASSED: $run"

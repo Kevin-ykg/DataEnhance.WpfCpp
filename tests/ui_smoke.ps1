@@ -30,6 +30,41 @@ try{
     }
     SetField '原始图像目录' $images; SetField '原始标签目录' $labels; SetField '输出图像目录' $oi; SetField '输出标签目录' $ol
     SetField '并行图像数 (1-4)' '2'
+    # The second label is Seg, while the selected task is Det. The whole batch must stop
+    # before the first valid image is written, and the user can retry after correction.
+    Set-Content "$labels\c.txt" '0 0.1 0.1 0.8 0.1 0.5 0.8' -Encoding utf8
+    $start=Find '开始裁切' ([Windows.Automation.ControlType]::Button)
+    $start.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $deadline=[DateTime]::Now.AddSeconds(15)
+    $dialog=$null
+    do {
+        Start-Sleep -Milliseconds 200
+        $cond=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'处理错误')
+        $dialog=$w.FindFirst([Windows.Automation.TreeScope]::Descendants,$cond)
+        if(!$dialog){
+            $dialog=[Windows.Automation.AutomationElement]::RootElement.FindFirst([Windows.Automation.TreeScope]::Children,
+                [Windows.Automation.AndCondition]::new($cond,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$p.Id)))
+        }
+    } while(!$dialog -and [DateTime]::Now -lt $deadline)
+    if(!$dialog){throw 'Task mismatch dialog did not appear'}
+    $texts=$dialog.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
+    $message=($texts | ForEach-Object {$_.Current.Name}) -join ' '
+    if($message -notmatch '标注数据类型与左上角选择的任务类型不一致' -or $message -notmatch 'Seg' -or $message -notmatch 'c.txt'){
+        throw "Unexpected mismatch message: $message"
+    }
+    if((Get-ChildItem $oi,$ol -File).Count -ne 0){throw 'Mismatch generated output'}
+    $button=$dialog.FindFirst([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button))
+    if($button){
+        $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    }else{
+        # In a hidden test window the native message box button can appear as a Pane.
+        Add-Type -Namespace TestUI -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool PostMessage(System.IntPtr h, uint msg, System.IntPtr w, System.IntPtr l);'
+        $button=$texts | Where-Object {$_.Current.Name -match '^(确定|确认|OK)$'} | Select-Object -First 1
+        if(!$button -or ![TestUI.Native]::PostMessage([IntPtr]$button.Current.NativeWindowHandle,0xF5,[IntPtr]0,[IntPtr]0)){throw 'Could not dismiss mismatch dialog'}
+    }
+    Start-Sleep -Seconds 1
+    if(!(Find '开始裁切' ([Windows.Automation.ControlType]::Button)).Current.IsEnabled){throw 'Mismatch must allow retry'}
+    Set-Content "$labels\c.txt" '0 0.5 0.5 0.5 0.5' -Encoding utf8
     $start=Find '开始裁切' ([Windows.Automation.ControlType]::Button)
     $start.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     $timeout=[DateTime]::Now.AddSeconds(30)

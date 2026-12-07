@@ -56,22 +56,24 @@ public sealed partial class MainWindow
                 int begin = next, end = Math.Min(files.Count, next + chunkSize);
                 next = end;
                 var pending = new List<ImageJob>(end - begin);
-                for (int i = begin; i < end; i++)
+                for (int i = begin; i < end && !_stopping; i++)
                 {
-                    string img = files[i], key = Key(img), stem = Path.GetFileNameWithoutExtension(img);
+                    if ((i - begin) % 8 == 0)
+                        await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Background);
+                    if (_stopping)
+                        break;
+                    string img = files[i], key = Key(img);
                     try
                     {
                         if (duplicates.Contains(key))
                             throw new IOException("同路径存在同名不同扩展图像，标签关联不明确");
                         string relative = Path.GetDirectoryName(Path.GetRelativePath(a["images"], img)) ?? "";
-                        string label = Path.Combine(a["labels"], relative, stem + ".txt");
-                        if (recursive && !File.Exists(label) && relative.Length > 0)
-                        {
-                            string flat = Path.Combine(a["labels"], stem + ".txt");
-                            if (File.Exists(flat) && stemCounts[stem] == 1)
-                                label = flat;
-                        }
+                        string label = ResolveImageLabel(a, img, stemCounts);
                         string oi = Path.Combine(a["outImages"], relative), ol = Path.Combine(a["outLabels"], relative);
+                        RequirePlainPath(img);
+                        RequirePlainPath(label);
+                        RequirePlainPath(oi);
+                        RequirePlainPath(ol);
                         if (!directories.Contains(oi))
                         {
                             Directory.CreateDirectory(oi);
