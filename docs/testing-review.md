@@ -8,12 +8,40 @@
     .\tests\edge_cases.ps1
     .\tests\ui_smoke.ps1
     .\tests\layout_smoke.ps1
+    .\tests\annotation_smoke.ps1
+    pwsh -Sta -File .\tests\annotation_export_smoke.ps1
+    pwsh -Sta -File .\tests\smart_label_smoke.ps1
 
 smoke.ps1 也可通过 -Configuration Debug 验证 Debug native 依赖和功能。
+annotation_smoke.ps1 启动对应配置的 WPF 程序，验证三种标注的绘制、保存和原生预览，以及撤销、自动保存和坏标签保护。测试在前台窗口内移动鼠标，结束时恢复鼠标位置。
+annotation_export_smoke.ps1 验证空图切出标注页时写出空 TXT，检查五种导出格式、几何和类别，以及仅导出当前图像时使用内存中的编辑结果。
+构建输出含 SlimSAM 时，smart_label_smoke.ps1 验证真实模型的悬停位置、候选预览、采纳和 YOLO 保存回读。
 如没有 HALCON SDK/许可证，需明确使用 -SkipHalcon；此时仅验证 OpenCV 功能，不代表转换通过。
+直接运行原生转换测试时，可将发布包的 `halcon/bin/x64-win64` 加入当前测试进程的 PATH，并通过本机 HALCON 安装或 `HALCON_LICENSE_FILE` 提供许可证。WPF 会为它启动的转换进程配置运行库路径。
 测试脚本自动在 tests 的时间戳目录生成合成图片、标注和日志，无真实生产数据上传。
 
-## 本次结构审查
+## 项目结构审查
+
+这轮覆盖 WPF 窗口与控件、标注读写与推理、原生几何与转换、Python 推理入口、解决方案与本地构建脚本，以及现有验证入口。
+
+| 检查项 | 结论与处理 |
+| --- | --- |
+| 分层与进程边界 | WPF 管理表单、状态和呈现，OpenCV 与 HALCON 在相互独立的 worker 中运行。训练模型复用独立 Python 子进程 |
+| 共享数据规则 | 路径检查、图像扫描和类别 JSON 原先由 MainWindow 持有。已提取为 DatasetFiles，标注和批处理可直接复用 |
+| 主窗口职责 | 窗口生命周期、布局、批处理、预览与表单注册各有明确入口。主窗口使用同一个实例持有共享任务状态 |
+| 布局与样式 | 工作区导航、参数卡片和固定操作区使用独立 XAML 资源字典。转换、裁切、增强和标注可视化复用这些样式 |
+| 参数契约 | WPF 字段仍按 XAML Tag 与 worker 键组合。新增参数时需联动表单、C# 参数快照和原生 CLI，并覆盖相应页面回归 |
+| 关键注释 | 补充了路径分隔、空标签状态、停止检查点、管道读取、过期推理、像素坐标、HALCON 轮廓和输出提交的说明 |
+
+维护入口见[源码导航](architecture.md#源码定位)。
+
+## 结构和布局改动验证（2026-12-09）
+
+- Visual Studio MSBuild 的 Debug 和 Release x64 完整解决方案构建通过。Release 已发布，Debug 输出包含 WPF 和两个原生 worker 的 PDB。
+- 以 800×600 验证六个页面的主操作。桌面回归覆盖裁切、增强、并发错误隔离、路径和类别预览，以及 Det、Seg、Obb 绘制和空图保存。
+- 使用发布包中的 HALCON DLL 和本机许可证通过原生冒烟及边界测试。标注格式导出和 SlimSAM 点提示回归通过。
+
+## 历史结构审查
 
 - 明确 WPF 与 C++ 责任边界；主窗口拆分为布局、页面、调度和预览四个 partial 文件。
 - 进程通信单独放 WorkerClient，标准输出与错误流同时逐行读取，防止大量第三方诊断累积成单个字符串。

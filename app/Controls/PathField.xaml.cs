@@ -5,7 +5,7 @@ using Microsoft.Win32;
 
 namespace DataEnhance.Controls;
 
-/// <summary>A reusable path picker with a display-only watermark and explicit reload notification.</summary>
+/// <summary>公用路径输入控件，分别处理提示文本、值修改和用户重新选择同一路径。</summary>
 public partial class PathField : UserControl
 {
     public static readonly DependencyProperty TitleProperty =
@@ -68,6 +68,7 @@ public partial class PathField : UserControl
             {
                 var dialog = new OpenFileDialog { Filter = Kind switch {
                     "hdict" => "HALCON 字典 (*.hdict)|*.hdict", "json" => "类别信息 (*.json)|*.json",
+                    "classes" => "类别信息 (*.json;*.txt)|*.json;*.txt",
                     _ => "图像|*.jpg;*.jpeg;*.png;*.bmp;*.tif;*.tiff|所有文件|*.*"
                 } };
                 if (dialog.ShowDialog(Window.GetWindow(this)) == true)
@@ -75,7 +76,7 @@ public partial class PathField : UserControl
             }
             if (selected != null)
             {
-                // Selecting the same path is an explicit reload (e.g. new data in an existing directory).
+                // 同一路径也可能已有新数据，手动重选时仍通知页面刷新。
                 bool same = string.Equals(Input.Text, selected, StringComparison.Ordinal);
                 Input.Text = selected;
                 if (same)

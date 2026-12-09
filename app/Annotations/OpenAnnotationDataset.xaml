@@ -1,0 +1,43 @@
+<Window x:Class="DataEnhance.Annotations.OpenAnnotationDataset"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:c="clr-namespace:DataEnhance.Controls"
+        Title="打开标注数据" Width="670" SizeToContent="Height" ResizeMode="NoResize"
+        WindowStartupLocation="CenterOwner" FontFamily="Microsoft YaHei UI" FontSize="13">
+    <StackPanel Margin="18">
+        <c:CopyableText Text="图像目录或文件" FontWeight="SemiBold" Margin="4,0,0,3" />
+        <DockPanel>
+            <Button DockPanel.Dock="Right" Content="选图片…" Click="ChooseImage_Click" Background="#46647E" />
+            <Button DockPanel.Dock="Right" Content="选目录…" Click="ChooseDirectory_Click" Background="#46647E" />
+            <TextBox x:Name="SourcePath" AutomationProperties.Name="图像目录或文件" />
+        </DockPanel>
+        <CheckBox x:Name="IncludeSubfolders" Content="包含子目录" IsChecked="True" />
+        <c:PathField x:Name="LabelPath" Title="标签目录（可选）" Kind="dir" Placeholder="自动寻找与 images 对应的 labels 目录" />
+        <c:PathField x:Name="ClassPath" Title="类别文件（可选）" Kind="classes" Placeholder="自动查找 class_info.json 或 classes.txt" />
+        <WrapPanel Margin="0,8,0,0">
+            <c:CopyableText Text="标注类型" VerticalAlignment="Center" Margin="4,0,8,0" />
+            <ComboBox x:Name="TaskType" Width="175" SelectedIndex="0" AutomationProperties.Name="标注类型">
+                <ComboBoxItem Content="Det · 矩形框" />
+                <ComboBoxItem Content="Seg · 多边形" />
+                <ComboBoxItem Content="Obb · 旋转框" />
+            </ComboBox>
+        </WrapPanel>
+        <WrapPanel x:Name="AngleOptions" Visibility="Collapsed">
+            <c:CopyableText Text="角度单位" VerticalAlignment="Center" Margin="4,0,8,0" />
+            <ComboBox x:Name="AngleUnit" SelectedIndex="0" AutomationProperties.Name="标注角度单位">
+                <ComboBoxItem Content="rad（弧度）" />
+                <ComboBoxItem Content="deg（角度）" />
+            </ComboBox>
+            <c:CopyableText Text="新标签格式" VerticalAlignment="Center" Margin="12,0,4,0" />
+            <ComboBox x:Name="NewObbFormat" SelectedIndex="0" AutomationProperties.Name="新旋转框标签格式">
+                <ComboBoxItem Content="四点" />
+                <ComboBoxItem Content="中心 + 角度" />
+            </ComboBox>
+        </WrapPanel>
+        <c:CopyableText x:Name="OpenError" Foreground="#A02B2B" TextWrapping="Wrap" Margin="4,3" />
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button Content="取消" IsCancel="True" Background="#46647E" />
+            <Button Content="打开" IsDefault="True" Click="Open_Click" />
+        </StackPanel>
+    </StackPanel>
+</Window>

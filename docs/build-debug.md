@@ -15,9 +15,15 @@
 也可按环境变量 OPENCV_ROOT、HALCONROOT 或 MSBuild 属性配置。
 本机配置不提交到 Git。
 
+构建完整解决方案时，HalconWorker 从 HalconRoot 暂存 HALCON x64 转换所需的 DLL，WPF 构建和发布将其复制至 halcon/bin/x64-win64。发布包不从 SDK 复制许可证。构建时可单独传入 -HalconRoot 指向选定的 SDK。
+
+SlimSAM 的 CPU 推理使用 NuGet 的 Microsoft.ML.OnnxRuntime。可将模型的两个 ONNX 文件及许可证放入 build/SlimSAM，以便自动复制到发布目录 Models/SlimSAM。也可从标注页直接加载其他本地模型目录。 [ONNX 模型来源](https://huggingface.co/Xenova/slimsam-77-uniform)
+
+训练模型预标注会发布 Inference/yolo_worker.py，使用选定的 Python 环境中的 Ultralytics、PyTorch 和推理运行时。可以在 build/YoloRuntime/python-path.txt 写入本机 Python 的绝对路径，或运行后在标注页设置。已有兼容的本地 ONNX Runtime 包可暂存于 build/YoloRuntime/python-packages。附带包仅供 Windows x64 的 Python 3.10 使用，用户环境中已有的包优先。TensorRT 依赖安装在相应的 Python 和 CUDA 环境中。 [Ultralytics 推理依赖](https://docs.ultralytics.com/integrations/tensorrt)
+
 ## 查看与编辑真实 XAML 界面
 
-在解决方案资源管理器展开 DataEnhance → MainWindow.xaml，即可用 XAML 编辑器或设计器查看所有五个功能页，展开文件可看到 MainWindow.xaml.cs。Controls 目录中的 PathField.xaml、NumberField.xaml 为公共输入组件。不要编辑生成的 obj/*.g.cs。
+在解决方案资源管理器展开 DataEnhance → MainWindow.xaml，可查看主窗口与六个功能页入口。图像标注布局位于 Annotations/AnnotationEditor.xaml，路径和数字输入的公共组件位于 Controls。可在对应 .xaml.cs 中调试交互。
 
 ## VS F5 调试管理代码
 

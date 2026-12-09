@@ -1,24 +1,19 @@
-﻿using System.Diagnostics;
-using System.Globalization;
 using System.IO;
-using System.Text;
 using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Input;
-using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using Microsoft.Win32;
 
 namespace DataEnhance;
 
 public sealed partial class MainWindow
 {
+    private readonly List<string> _previewFiles = new();
+    private int _previewIndex;
+
     private sealed record PreviewClassRow(int Id, string Name);
     private Dictionary<int, string> _previewClasses = new();
     private string _previewClassSource = "请先加载数据";
 
-    /// <summary>Use an explicit JSON file when provided; otherwise search the selected image
-    /// and label directories and their parents. Conflicting metadata needs a user choice.</summary>
+    /// <summary>优先使用指定的类别 JSON。自动发现多个文件时逐项比较映射，冲突时先显示原始 ID。</summary>
     private void LoadPreviewClasses(Dictionary<string, string> a)
     {
         _previewClasses.Clear();
@@ -27,7 +22,7 @@ public sealed partial class MainWindow
         {
             if (!string.IsNullOrWhiteSpace(a["classes"]))
             {
-                _previewClasses = ReadClassInfo(RequireFile(a["classes"]));
+                _previewClasses = DatasetFiles.ReadClassInfo(DatasetFiles.RequireFile(a["classes"]));
                 _previewClassSource = $"已加载 {Path.GetFileName(a["classes"])}";
                 return;
             }
@@ -55,9 +50,10 @@ public sealed partial class MainWindow
                 Probe(a["images"]);
             if (candidates.Count == 0)
                 return;
-            var maps = candidates.Select(path => (Path: path, Classes: ReadClassInfo(path))).ToList();
+            var maps = candidates.Select(path => (Path: path, Classes: DatasetFiles.ReadClassInfo(path))).ToList();
             var first = maps[0].Classes;
-            if(maps.Any(m=>m.Classes.Count!=first.Count || first.Any(kv=>!m.Classes.TryGetValue(kv.Key,out string? name)||name!=kv.Value)))
+            if (maps.Any(map => map.Classes.Count != first.Count ||
+                                first.Any(entry => !map.Classes.TryGetValue(entry.Key, out string? name) || name != entry.Value)))
             {
                 _previewClassSource = "发现多份不一致的 class_info.json，请手动选择类别文件；暂仅显示 ID。";
                 return;
@@ -82,18 +78,11 @@ public sealed partial class MainWindow
         _classInfoStatus.Text = _previewClassSource;
     }
 
-    // Lock only preview inputs while rendering; preserve any running batch's state.
+    // 预览期间锁定本页字段和任务类型，避免文件、类别表与当前任务串用。
     private void SetPreviewBusy(bool busy)
     {
         _previewBusy = busy;
         UpdateInteractionState();
-    }
-
-    private static bool IsWorkerTemporaryImage(string path)
-    {
-        string stem = Path.GetFileNameWithoutExtension(path);
-        int marker = stem.LastIndexOf(".partial-", StringComparison.OrdinalIgnoreCase);
-        return marker >= 0 && Guid.TryParse(stem[(marker + 9)..], out _);
     }
 
     private async Task LoadPreview()
@@ -104,9 +93,11 @@ public sealed partial class MainWindow
         try
         {
             var a = Collect(_pages["preview"]);
-            RequireDir(a["labels"]);
-            var files = string.IsNullOrWhiteSpace(a["single"]) ? await Task.Run(() => Files(RequireDir(a["images"])).Where(f => !IsWorkerTemporaryImage(f)).ToList())
-                                                               : new List<string> { RequireFile(a["single"]) };
+            DatasetFiles.RequireDirectory(a["labels"]);
+            var files = string.IsNullOrWhiteSpace(a["single"])
+                ? await Task.Run(() => DatasetFiles.ListImages(DatasetFiles.RequireDirectory(a["images"]))
+                    .Where(file => !DatasetFiles.IsWorkerTemporaryImage(file)).ToList())
+                : new List<string> { DatasetFiles.RequireFile(a["single"]) };
             _previewFiles.Clear();
             _previewFiles.AddRange(files);
             if (_previewFiles.Count == 0)
@@ -153,8 +144,7 @@ public sealed partial class MainWindow
         }
     }
 
-    /// <summary>Render only the current image through the isolated native worker.
-    /// OnLoad + Freeze releases the temporary file and avoids retaining file handles.</summary>
+    /// <summary>独立 worker 只渲染当前图像。OnLoad 将像素读入内存，使 finally 可以删除临时 PNG。</summary>
     private async Task ShowPreviewCore()
     {
         string temp = Path.Combine(Path.GetTempPath(), "DataEnhance_" + Guid.NewGuid() + ".png");
@@ -220,6 +210,31 @@ public sealed partial class MainWindow
             catch
             {
             }
+        }
+    }
+
+    private void ClearPreview(string message)
+    {
+        _previewFiles.Clear();
+        _image.Source = null;
+        _previewInfo.Text = message;
+        _previewClasses.Clear();
+        _previewClassSource = "请先加载数据";
+        _classGrid.ItemsSource = null;
+        _classInfoStatus.Text = _previewClassSource;
+    }
+
+    private async void LoadPreview_Click(object sender, RoutedEventArgs e) => await LoadPreview();
+    private async void PrevPreview_Click(object sender, RoutedEventArgs e) => await MovePreview(-1);
+    private async void NextPreview_Click(object sender, RoutedEventArgs e) => await MovePreview(1);
+    private async void JumpPreview_Click(object sender, RoutedEventArgs e)
+    {
+        if (!CanPreview)
+            return;
+        if (int.TryParse(_jumpIndex.Text, out int n) && n >= 1 && n <= _previewFiles.Count)
+        {
+            _previewIndex = n - 1;
+            await ShowPreview();
         }
     }
 }

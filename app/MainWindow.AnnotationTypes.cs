@@ -20,8 +20,7 @@ public sealed partial class MainWindow
         $"检测到：{(actual == "Seg/Obb" ? "Seg 或 Obb（四点标注）" : AnnotationTypeName(actual))}\n" +
         $"位置：{location}\n请切换任务类型或检查标注数据后重试。";
 
-    // YOLO four-point polygons are shared by Seg and Obb; field count alone cannot
-    // distinguish them. Never reject a valid quadrilateral based on a guess.
+    // Seg 与 Obb 都能写成四组坐标。字段数相同时保留用户选择的任务类型，并返回歧义提示。
     private static bool CheckAnnotationType(string label, string selected, string? cancel = null)
     {
         if (!File.Exists(label))
@@ -40,7 +39,7 @@ public sealed partial class MainWindow
                 var fields = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
                 if (fields.Length == 0)
                     continue;
-                // Malformed rows are not evidence of a different task type.
+                // 坏行由实际解析阶段报出，任务类型预检只使用可识别的行。
                 if (!fields.All(f => double.TryParse(f, NumberStyles.Float, CultureInfo.InvariantCulture, out double n)
                                      && double.IsFinite(n)))
                     continue;

@@ -1,5 +1,6 @@
 #include "core.hpp"
 #include <HalconCpp.h>
+#include <windows.h>
 #include <algorithm>
 #include <iostream>
 #include <set>
@@ -79,7 +80,7 @@ static std::string classes(const HTuple &ids, const HTuple &names)
     }
     return a + "]," + b + "]}\n";
 }
-// Convert HALCON row/column, rectangle2 and iconic mask data into the common pixel polygon model.
+// 将 HALCON 的行列坐标、rectangle2 和掩码转为统一的 X/Y 像素轮廓。
 static Labels fromDict(const HTuple &sample, Task t)
 {
     Labels out;
@@ -120,8 +121,7 @@ static Labels fromDict(const HTuple &sample, Task t)
             }
             if (polygons.empty())
                 throw std::runtime_error("Empty/degenerate mask");
-            // YOLO has no hole representation. Keep disjoint external contours,
-            // but do not turn holes into positive objects.
+            // YOLO 多边形只写外轮廓。各独立连通域分别输出，孔洞不作为独立对象写入。
             std::sort(polygons.begin(), polygons.end(), [](const Poly &a, const Poly &b) {
                 return std::abs(cv::contourArea(a)) > std::abs(cv::contourArea(b));
             });
@@ -191,8 +191,7 @@ static const char *taskName(Task t)
 {
     return t == Task::Det ? "Det" : t == Task::Seg ? "Seg" : "Obb";
 }
-// Masks are accompanied by rectangle1 boxes in HALCON Seg datasets.
-// Check types before exporting any image/label pairs to avoid partial conversions.
+// HALCON 分割样本可同时带有 rectangle1 和掩码。在写出配对前预检任务类型。
 static bool checkSampleTypes(const Args &a, const HTuple &samples, Task selected)
 {
     for (Hlong i = 0; i < samples.Length(); ++i)
@@ -210,7 +209,7 @@ static bool checkSampleTypes(const Args &a, const HTuple &samples, Task selected
             const bool det = hasKey(sample, "bbox_row1") && hasKey(sample, "bbox_col1") &&
                              hasKey(sample, "bbox_row2") && hasKey(sample, "bbox_col2");
             if (!mask && !obb && !det)
-                continue; // normal per-sample error handling diagnoses incomplete annotations
+                continue; // 字段缺失交由逐样本校验报告。
             Task actual = mask ? Task::Seg : obb ? Task::Obb : Task::Det;
             if (actual != selected)
             {
@@ -221,12 +220,12 @@ static bool checkSampleTypes(const Args &a, const HTuple &samples, Task selected
         }
         catch (const HException &)
         {
-            // Leave broken samples to the existing per-sample error boundary.
+            // 损坏样本由单样本的异常边界处理。
         }
     }
     return true;
 }
-// Read a dataset dictionary once and isolate each sample; output image/label pairs transactionally.
+// 字典只读取一次，逐样本处理并提交对应的图像和标签。
 static int exportYolo(const Args &a, Task t)
 {
     fs::path src = get(a, L"hdict"), dest = get(a, L"output");
@@ -267,7 +266,7 @@ static int exportYolo(const Args &a, Task t)
             auto outImage = dest / "images" / (stem + L".jpg");
             auto outLabel = dest / "labels" / (stem + L".txt");
             auto text = labelText(l, image.size(), t, flag(a, L"angleOutput"), flag(a, L"degrees"));
-            // Still decode to validate the original; skip only the unnecessary JPEG encoding.
+            // 保留完整解码校验，JPEG 输出时直接复制压缩数据。
             if (isJpeg(dir / file))
                 copyImagePair(dir / file, outImage, outLabel, text);
             else
@@ -290,7 +289,7 @@ static int exportYolo(const Args &a, Task t)
     line("SUMMARY " + std::to_string(good) + " " + std::to_string(bad));
     return good || !bad ? 0 : 1;
 }
-// Build a single DL sample with matched class IDs and geometry tuples. HALCON objects use RAII.
+// 为单个 DL 样本生成类别与几何元组，元组索引逐对象对齐，HALCON 句柄按作用域释放。
 static HTuple sampleDict(const fs::path &image, const Labels &labels, Task t, Hlong id)
 {
     HTuple h;
@@ -378,7 +377,7 @@ static HTuple sampleDict(const fs::path &image, const Labels &labels, Task t, Hl
     }
     return h;
 }
-// Keep metadata handles until the final dictionary is written; decoded image buffers are per sample.
+// 元数据句柄保留到字典落盘，完整图像的解码缓冲区逐样本释放。
 static int importYolo(const Args &a, Task t)
 {
     fs::path dir = get(a, L"images"), labels = get(a, L"labels"), dest = get(a, L"output"), ci = get(a, L"classes");
@@ -476,8 +475,22 @@ int wmain(int argc, wchar_t **argv)
         waitForNativeDebugger(a);
         configureOpenCv();
         SetSystem("clip_region", "false");
-        auto t = task(a);
         auto op = get(a, L"op");
+        if (op == L"runtime")
+        {
+            // 实际执行转换用到的字典操作，检查运行库和许可证。
+            HTuple version, dict;
+            CreateDict(&dict);
+            GetSystem("version", &version);
+            line("RUNTIME " + utf8(ws(version)));
+            const HMODULE module = GetModuleHandleW(L"halcon.dll");
+            wchar_t path[32768];
+            const auto length = module ? GetModuleFileNameW(module, path, ARRAYSIZE(path)) : 0;
+            if (length > 0 && length < ARRAYSIZE(path))
+                line("MODULE " + utf8(std::wstring(path, length)));
+            return 0;
+        }
+        auto t = task(a);
         if (op == L"export")
             return exportYolo(a, t);
         if (op == L"import")

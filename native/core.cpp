@@ -111,8 +111,7 @@ void waitForNativeDebugger(const Args &a)
     if (!GetEnvironmentVariableW(L"DATAENHANCE_WAIT_FOR_NATIVE_DEBUGGER", enabled, 8) || std::wstring(enabled) != L"1")
         return;
 
-    // The worker process may finish before a developer can attach. Debug builds
-    // offer an opt-in, bounded wait; the WPF log exposes the PID.
+    // worker 可能在附加调试器前结束。Debug 模式提供按需等待，WPF 日志会显示 PID。
     line("DEBUG waiting for native debugger; PID " + std::to_string(GetCurrentProcessId()));
     const ULONGLONG deadline = GetTickCount64() + 120000;
     while (!IsDebuggerPresent() && GetTickCount64() < deadline)
@@ -149,17 +148,16 @@ Task task(const Args &a)
         return Task::Obb;
     throw std::runtime_error("Invalid task");
 }
-// Read compressed bytes with a filesystem path first: cv::imread on Windows may not handle Unicode paths.
 void configureOpenCv()
 {
-    // The application uses bounded outer process parallelism. Avoid optional
-    // backend probing and nested pools; retain real OpenCV warnings/errors.
+    // 外层已限制并行 worker 数。禁用可选 OpenCV 并行插件，避免嵌套线程池和无用的 DLL 探测。
     _putenv_s("OPENCV_PARALLEL_PRIORITY_ONETBB", "0");
     _putenv_s("OPENCV_PARALLEL_PRIORITY_TBB", "0");
     _putenv_s("OPENCV_PARALLEL_PRIORITY_OPENMP", "0");
     cv::utils::logging::setLogLevel(cv::utils::logging::LOG_LEVEL_WARNING);
     cv::setNumThreads(1);
 }
+// Windows 下用文件系统路径读入字节，然后交给 OpenCV 解码，兼容中文路径。
 cv::Mat readImage(const fs::path &p)
 {
     auto size = fs::file_size(p);
@@ -175,8 +173,7 @@ cv::Mat readImage(const fs::path &p)
     return img;
 }
 
-// Windows Imaging Component metadata is far cheaper than decoding RGB pixels.
-// COM and the decoder factory are initialized once, then each frame is released.
+// 通过 WIC 读取尺寸可省去 RGB 解码。COM 与工厂复用，各图像帧按作用域释放。
 cv::Size readImageSize(const fs::path &p)
 {
     using Microsoft::WRL::ComPtr;
@@ -213,7 +210,7 @@ cv::Size readImageSize(const fs::path &p)
             w <= INT_MAX && h <= INT_MAX)
             return {static_cast<int>(w), static_cast<int>(h)};
     }
-    // Unsupported or invalid headers go through the existing decoder/error path.
+    // 不支持或损坏的图像头回退到完整解码，由同一路径报告图像错误。
     return readImage(p).size();
 }
 
@@ -344,7 +341,7 @@ Labels readLabels(const fs::path &p, cv::Size sz, Task t, bool degrees, bool mis
     }
     return out;
 }
-// Sutherland-Hodgman intersection with the four rectangle edges. Snap intersections to boundaries.
+// 依次对裁切框的四条边执行 Sutherland–Hodgman 求交，将交点落在确定的边界坐标。
 static Poly clipPoly(Poly p, cv::Rect2f r)
 {
     for (int edge = 0; edge < 4; edge++)
@@ -374,8 +371,7 @@ static Poly clipPoly(Poly p, cv::Rect2f r)
             {
                 float f = da / (da - db);
                 auto point = a + (b - a) * f;
-                // Snap the clipped coordinate exactly to its boundary so
-                // disconnected polygon edge cancellation is stable at large image sizes.
+                // 精确贴边使相反方向的边可稳定配对，避免大图中的浮点误差留下多余边。
                 switch (edge)
                 {
                 case 0:
@@ -402,9 +398,8 @@ static Poly clipPoly(Poly p, cv::Rect2f r)
     }
     return p;
 }
-// Sutherland-Hodgman represents disconnected intersections as a closed walk
-// with opposite edges along the clipping border. Split those edges at all
-// border vertices, cancel reverse edges, and extract the remaining cycles.
+// 裁切后的多个不连通部分可能被贴边的往返路径连接。先在边界顶点拆边，
+// 再抵消方向相反的边，最后提取各独立闭合轮廓。
 static std::vector<Poly> splitClippedWalk(const Poly &p, cv::Rect2f r)
 {
     if (p.size() < 3)
@@ -587,7 +582,7 @@ Labels clipped(const Labels &labels, Task t, cv::Rect2f r, double minArea, bool 
                 rr.center.x = std::clamp(rr.center.x, 0.f, r.width);
                 rr.center.y = std::clamp(rr.center.y, 0.f, r.height);
                 component = rectPoints(rr);
-                // Preserve orthogonality instead of clamping each corner separately.
+                // 等比缩小可保持四边正交，避免逐顶点截断破坏旋转矩形。
                 float factor = 1;
                 for (auto q : component)
                 {
@@ -611,7 +606,7 @@ Labels clipped(const Labels &labels, Task t, cv::Rect2f r, double minArea, bool 
     }
     return out;
 }
-// The image dimensions here are the OUTPUT dimensions, including any tile padding.
+// 归一化分母是补边后的实际输出尺寸。
 std::string labelText(const Labels &labels, cv::Size sz, Task t, bool angleFormat, bool degrees)
 {
     std::ostringstream s;
@@ -685,7 +680,7 @@ void savePair(const fs::path &image, const fs::path &label, const cv::Mat &img, 
     commitPair(image, label, text, [&](const fs::path &tmp) { writeImage(tmp, img); });
 }
 
-// Preserve the original JPEG bitstream instead of wasting time and quality on re-encoding.
+// 直接保留 JPEG 压缩字节可省去重复编码并保持原画质。
 void copyImagePair(const fs::path &source, const fs::path &image, const fs::path &label, const std::string &text)
 {
     commitPair(image, label, text, [&](const fs::path &tmp) {

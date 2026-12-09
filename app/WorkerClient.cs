@@ -5,9 +5,7 @@ using System.Text;
 namespace DataEnhance;
 
 /// <summary>
-/// Managed/native protocol boundary. The native tool runs in its own process, so its C++
-/// exceptions and fatal process failures cannot corrupt the WPF process. Arguments are passed
-/// without a shell; Unicode paths and paths containing spaces are preserved.
+/// 本机 worker 的进程边界。独立进程隔离原生故障，使用 ArgumentList 逐项传递 Unicode 路径和参数。
 /// </summary>
 internal static class WorkerClient
 {
@@ -33,19 +31,14 @@ internal static class WorkerClient
             start.ArgumentList.Add(key);
             start.ArgumentList.Add(value);
         }
-        if (executable == "HalconWorker.exe")
-        {
-            string? root = Environment.GetEnvironmentVariable("HALCONROOT");
-            if (!string.IsNullOrWhiteSpace(root))
-                start.Environment["PATH"] = Path.Combine(root, "bin", "x64-win64") + ";" + start.Environment["PATH"];
-        }
+        if (executable == HalconRuntime.Worker)
+            HalconRuntime.Configure(start);
 
         using var process = new Process { StartInfo = start };
         if (!process.Start())
             throw new IOException("无法启动处理程序");
 
-        // Drain both pipes concurrently, line by line. Reading stderr to the end into
-        // a single string would grow memory if a third-party SDK emitted many diagnostics.
+        // 同时排空两个管道，避免任一缓冲区占满后阻塞子进程。批量输出时定期让出 Dispatcher。
         async Task ReadAsync(StreamReader reader, string prefix)
         {
             int lines = 0;
@@ -61,8 +54,7 @@ internal static class WorkerClient
         {
             Task stdout = ReadAsync(process.StandardOutput, "");
             Task stderr = ReadAsync(process.StandardError, "[stderr] ");
-            // Observe an early pipe/callback failure immediately rather than waiting
-            // indefinitely for the other pipe while a child keeps running.
+            // 任一读管道或回调出错时立即进入清理，避免另一个管道持续等待子进程。
             Task first = await Task.WhenAny(stdout, stderr);
             await first;
             await Task.WhenAll(stdout, stderr);
@@ -71,8 +63,7 @@ internal static class WorkerClient
         }
         catch
         {
-            // Only this owned worker is terminated if our pipe reader/callback fails.
-            // Normal user cancellation remains cooperative via the marker file.
+            // 此处只回收本次启动的进程。常规停止任务由标记文件通知各 worker。
             try
             {
                 if (!process.HasExited)

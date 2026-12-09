@@ -67,7 +67,7 @@ try{
     Start-Sleep -Milliseconds 250
     AssertField '输出图像目录' "$dataset\images_crop";AssertField '输出标签目录' "$dataset\labels_crop"
     AssertDirectories @("$dataset\images_crop","$dataset\labels_crop")
-    AssertText '并非裁切小图的面积'
+    AssertText '裁切后单个对象的有效像素面积'
     SetField '输出图像目录' "$run\custom_crop"
     AssertField '输出图像目录' "$run\custom_crop"
     SetField '原始标签目录' $otherLabels
@@ -97,7 +97,7 @@ try{
     SetField '原始图像目录' $images;SetField '原始标签目录' $labels
     AssertField '输出图像目录' "$dataset\images_aug";AssertField '输出标签目录' "$dataset\labels_aug"
     AssertDirectories @("$dataset\images_aug","$dataset\labels_aug")
-    AssertText '增强后目标有效标注面积';AssertText '随机增强结果的初始值'
+    AssertText '增强后单个对象的有效像素面积';AssertText '相同图像、参数和随机种子可复现增强结果'
     SetField '并行图像数 (1-16)' '16';AssertField '并行图像数 (1-16)' '16'
     SetField '每张图像增强倍数' '2'
     $start=Find '开始数据增强' ([Windows.Automation.ControlType]::Button)

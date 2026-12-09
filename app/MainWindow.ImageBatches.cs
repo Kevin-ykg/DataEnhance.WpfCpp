@@ -10,8 +10,7 @@ public sealed partial class MainWindow
     private const int ChunkSize = 64;
     private sealed record ImageJob(int Id, string Key, string Image, string Label, string OutImages, string OutLabels);
 
-    /// <summary>Amortize native startup over bounded chunks. Each lane has at most one
-    /// child process, and each child decodes at most one image at a time.</summary>
+    /// <summary>有界分块调度。每条队列同时运行一个 worker，每个 worker 同时解码一张图像。</summary>
     private async Task<(int Ok, int Bad, int Outputs)> RunImageBatches(Dictionary<string, string> a, List<string> files)
     {
         bool recursive = a.GetValueOrDefault("recursive") == "1";
@@ -27,7 +26,7 @@ public sealed partial class MainWindow
         int limit = Math.Max(1, Math.Min(requested, Environment.ProcessorCount));
         Append(
             $"并行数：配置 {requested}，实际 {Math.Min(limit,files.Count)}（逻辑处理器 {Environment.ProcessorCount}）。");
-        // Distribute even smaller jobs across lanes rather than giving one worker the entire list.
+        // 小批量也均分给各条队列，避免启动多个 worker 后只让一个处理所有任务。
         int maxChunk = a["op"] == "augment" ? 32 : ChunkSize;
         int chunkSize = Math.Clamp((files.Count + limit - 1) / limit, 1, maxChunk);
         var refresh = Stopwatch.StartNew();
@@ -70,10 +69,10 @@ public sealed partial class MainWindow
                         string relative = Path.GetDirectoryName(Path.GetRelativePath(a["images"], img)) ?? "";
                         string label = ResolveImageLabel(a, img, stemCounts);
                         string oi = Path.Combine(a["outImages"], relative), ol = Path.Combine(a["outLabels"], relative);
-                        RequirePlainPath(img);
-                        RequirePlainPath(label);
-                        RequirePlainPath(oi);
-                        RequirePlainPath(ol);
+                        DatasetFiles.RequirePlainPath(img);
+                        DatasetFiles.RequirePlainPath(label);
+                        DatasetFiles.RequirePlainPath(oi);
+                        DatasetFiles.RequirePlainPath(ol);
                         if (!directories.Contains(oi))
                         {
                             Directory.CreateDirectory(oi);
@@ -92,8 +91,8 @@ public sealed partial class MainWindow
                     }
                 }
 
-                // On a fatal native crash, FILE_BEGIN identifies the possibly partially written
-                // image. Never retry that image automatically; restart only unstarted rows.
+                // 原生进程异常退出时，FILE_BEGIN 定位可能已写出部分结果的图像。
+                // 下一次分块从尚未开始的行恢复，避免同一图像重复生成输出。
                 while (pending.Count > 0 && !_stopping)
                 {
                     string manifest = Path.Combine(LogFolder, Guid.NewGuid() + ".batch");
@@ -177,8 +176,7 @@ public sealed partial class MainWindow
                         Fail(crashed.Key, $"处理进程异常退出（{exit}），可能有部分输出，请检查；继续剩余文件。");
                     if (finished.Count == 0)
                     {
-                        // No file ever began: infrastructure/protocol error. Fail this bounded
-                        // chunk instead of restarting it indefinitely.
+                        // 连首个 FILE_BEGIN 都未收到时，按启动或协议错误处理本分块，避免无界重试。
                         foreach (var job in pending)
                             Fail(job.Key, failure ?? $"批处理进程启动或协议错误（退出码 {exit}）");
                         break;

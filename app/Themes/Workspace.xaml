@@ -1,0 +1,131 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:c="clr-namespace:DataEnhance.Controls">
+    <SolidColorBrush x:Key="WorkspaceInk" Color="#203A52" />
+    <SolidColorBrush x:Key="WorkspaceMuted" Color="#52697F" />
+    <SolidColorBrush x:Key="WorkspaceStroke" Color="#D2DCE7" />
+    <SolidColorBrush x:Key="WorkspaceTint" Color="#E9F3FE" />
+    <SolidColorBrush x:Key="WorkspaceSlate" Color="#405E78" />
+
+    <Style x:Key="WorkspaceCard" TargetType="Border">
+        <Setter Property="Background" Value="White" />
+        <Setter Property="BorderBrush" Value="{StaticResource WorkspaceStroke}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="6" />
+        <Setter Property="Padding" Value="8" />
+    </Style>
+    <Style x:Key="WorkspaceFooter" TargetType="Border" BasedOn="{StaticResource WorkspaceCard}">
+        <Setter Property="Padding" Value="9,4" />
+        <Setter Property="Margin" Value="0,8,0,0" />
+    </Style>
+    <Style x:Key="WorkspaceSecondary" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+        <Setter Property="Background" Value="{StaticResource WorkspaceSlate}" />
+    </Style>
+    <Style x:Key="WorkspaceAction" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+        <Setter Property="MinWidth" Value="128" />
+        <Setter Property="MinHeight" Value="34" />
+    </Style>
+    <Style x:Key="WorkspaceTaskStatus" TargetType="c:CopyableText" BasedOn="{StaticResource {x:Type c:CopyableText}}">
+        <Setter Property="Foreground" Value="{StaticResource WorkspaceMuted}" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="TextWrapping" Value="Wrap" />
+        <Setter Property="Margin" Value="4" />
+    </Style>
+
+    <Style x:Key="WorkspaceGroup" TargetType="GroupBox" BasedOn="{StaticResource {x:Type GroupBox}}">
+        <Setter Property="Foreground" Value="{StaticResource WorkspaceInk}" />
+        <Setter Property="Padding" Value="10,5,10,8" />
+        <Setter Property="Margin" Value="0,0,0,8" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="GroupBox">
+                    <Border Style="{StaticResource WorkspaceCard}" Padding="0">
+                        <DockPanel>
+                            <Border DockPanel.Dock="Top" BorderBrush="{StaticResource WorkspaceStroke}"
+                                    BorderThickness="0,0,0,1" Background="#F7FAFC" CornerRadius="6,6,0,0" Padding="13,8">
+                                <ContentPresenter ContentSource="Header" RecognizesAccessKey="True" />
+                            </Border>
+                            <ContentPresenter Margin="{TemplateBinding Padding}" />
+                        </DockPanel>
+                    </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style x:Key="AugmentationRow" TargetType="WrapPanel">
+        <Setter Property="Margin" Value="0,1,0,3" />
+        <Setter Property="Background" Value="#F7FAFC" />
+    </Style>
+
+    <!-- 导航的 Header 保留为文本，供复制菜单、键盘和 UI Automation 读取。 -->
+    <Style x:Key="WorkspaceTab" TargetType="TabItem" BasedOn="{StaticResource {x:Type TabItem}}">
+        <Setter Property="Foreground" Value="{StaticResource WorkspaceInk}" />
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="Margin" Value="0,0,3,3" />
+        <Setter Property="Padding" Value="9,8" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="TabItem">
+                    <Border x:Name="TabBackground" Padding="{TemplateBinding Padding}" Background="Transparent"
+                            CornerRadius="5" BorderBrush="Transparent" BorderThickness="1">
+                        <StackPanel Orientation="Horizontal">
+                            <Path x:Name="PageIcon" Width="15" Height="15" Stretch="Uniform" StrokeThickness="1.45"
+                                  StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                                  Stroke="{TemplateBinding Foreground}" Margin="0,0,6,0" VerticalAlignment="Center"
+                                  Data="M 2,2 H 14 V 14 H 2 Z M 6,10 L 11,5" />
+                            <ContentPresenter ContentSource="Header" RecognizesAccessKey="True" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="Tag" Value="export">
+                            <Setter TargetName="PageIcon" Property="Data" Value="M 2,3 H 7 M 2,3 V 13 H 7 M 6,8 H 14 M 11,5 L 14,8 11,11" />
+                        </Trigger>
+                        <Trigger Property="Tag" Value="import">
+                            <Setter TargetName="PageIcon" Property="Data" Value="M 9,3 H 14 V 13 H 9 M 2,8 H 11 M 8,5 L 11,8 8,11" />
+                        </Trigger>
+                        <Trigger Property="Tag" Value="tile">
+                            <Setter TargetName="PageIcon" Property="Data" Value="M 2,2 H 14 V 14 H 2 Z M 8,2 V 14 M 2,8 H 14" />
+                        </Trigger>
+                        <Trigger Property="Tag" Value="augment">
+                            <Setter TargetName="PageIcon" Property="Data" Value="M 7,1 L 9,5 13,7 9,9 7,13 5,9 1,7 5,5 Z M 13,10 V 15 M 10.5,12.5 H 15.5" />
+                        </Trigger>
+                        <Trigger Property="Tag" Value="preview">
+                            <Setter TargetName="PageIcon" Property="Data" Value="M 1,8 Q 8,-1 15,8 Q 8,17 1,8 Z M 10,8 A 2,2 0 1 1 6,8 A 2,2 0 1 1 10,8" />
+                        </Trigger>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="TabBackground" Property="Background" Value="#F0F5FA" />
+                        </Trigger>
+                        <Trigger Property="IsSelected" Value="True">
+                            <Setter Property="Foreground" Value="{DynamicResource Blue}" />
+                            <Setter Property="FontWeight" Value="SemiBold" />
+                            <Setter TargetName="TabBackground" Property="Background" Value="{StaticResource WorkspaceTint}" />
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="TabBackground" Property="BorderBrush" Value="#6D97C1" />
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Foreground" Value="#8192A2" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style x:Key="WorkspaceNavigation" TargetType="TabControl">
+        <Setter Property="ItemContainerStyle" Value="{StaticResource WorkspaceTab}" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="TabControl">
+                    <DockPanel KeyboardNavigation.TabNavigation="Local">
+                        <Border DockPanel.Dock="Top" Style="{StaticResource WorkspaceCard}" Padding="6,5,3,2" Margin="0,0,0,7">
+                            <TabPanel IsItemsHost="True" KeyboardNavigation.TabIndex="0" />
+                        </Border>
+                        <ContentPresenter x:Name="PART_SelectedContentHost" ContentSource="SelectedContent"
+                                          KeyboardNavigation.TabIndex="1" />
+                    </DockPanel>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+</ResourceDictionary>

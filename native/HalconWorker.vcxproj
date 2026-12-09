@@ -32,6 +32,18 @@
   <Target Name="WarnHalconUnavailable" BeforeTargets="PrepareForBuild" Condition="'$(HalconAvailable)'!='true'">
     <Message Importance="high" Text="HALCON SDK not configured: building a conversion-unavailable stub." />
   </Target>
+  <Target Name="StageHalconRuntime" AfterTargets="Build" Condition="'$(HalconAvailable)'=='true'">
+    <PropertyGroup>
+      <HalconRuntimeBin>$(HalconRoot)\bin\x64-win64</HalconRuntimeBin>
+    </PropertyGroup>
+    <ItemGroup>
+      <HalconRuntimeDll Include="$(HalconRuntimeBin)\halcon.dll;$(HalconRuntimeBin)\halconcpp.dll" />
+      <HalconRuntimeDll Include="$(HalconRuntimeBin)\libiomp5md.dll" Condition="Exists('$(HalconRuntimeBin)\libiomp5md.dll')" />
+    </ItemGroup>
+    <Copy SourceFiles="@(HalconRuntimeDll)" DestinationFolder="$(OutDir)halcon\bin\x64-win64" SkipUnchangedFiles="true" />
+    <WriteLinesToFile File="$(OutDir)halcon\sdk-root.txt" Lines="$(HalconRoot)" Encoding="UTF-8"
+                      Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
   <ItemGroup>
     <ProjectReference Include="VisionCore.vcxproj"><Project>{A56B2614-2E25-4C0C-9A2F-251C6F5059C1}</Project></ProjectReference>
   </ItemGroup>

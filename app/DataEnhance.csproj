@@ -5,6 +5,8 @@
     <UseWPF>true</UseWPF>
     <Platforms>x64</Platforms>
     <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>DataEnhance</AssemblyName>
@@ -16,7 +18,26 @@
     <NativeOutputDir Condition="'$(NativeOutputDir)'==''">$(MSBuildProjectDirectory)\..\artifacts\native\$(Configuration)\</NativeOutputDir>
   </PropertyGroup>
   <ItemGroup>
-    <Resource Include="Assets\DataEnhance.ico" />
+    <Resource Include="Assets\DataEnhance.ico;Assets\DataEnhance.png" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.24.4" />
+    <None Update="Inference\yolo_worker.py" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="..\build\YoloRuntime\python-path.txt" Condition="Exists('..\build\YoloRuntime\python-path.txt')">
+      <Link>Inference\python-path.txt</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+    <Content Include="..\build\YoloRuntime\python-packages\**\*"
+             Exclude="..\build\YoloRuntime\python-packages\**\__pycache__\**\*;..\build\YoloRuntime\python-packages\Scripts\**\*">
+      <Link>Inference\python-packages\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+    <Content Include="..\build\SlimSAM\*.onnx;..\build\SlimSAM\*.txt"
+             Condition="Exists('..\build\SlimSAM\vision_encoder_quantized.onnx')">
+      <Link>Models\SlimSAM\%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
   </ItemGroup>
   <!-- Files are resolved at execution time, after the solution built both workers.
        Never copy Release binaries into a Debug app (or vice versa). -->
@@ -25,13 +46,17 @@
     <ItemGroup>
       <NativeFiles Include="$(NativeOutputDir)VisionWorker.exe;$(NativeOutputDir)HalconWorker.exe" />
       <NativeFiles Include="$(NativeOutputDir)*Worker.pdb;$(NativeOutputDir)opencv_world*.dll" />
+      <HalconBuildFiles Include="$(NativeOutputDir)halcon\**\*" />
     </ItemGroup>
     <Copy SourceFiles="@(NativeFiles)" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(HalconBuildFiles)" DestinationFiles="@(HalconBuildFiles->'$(TargetDir)halcon\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
   </Target>
   <Target Name="PublishNativeWorkers" AfterTargets="Publish">
     <ItemGroup>
       <NativePublishFiles Include="$(NativeOutputDir)VisionWorker.exe;$(NativeOutputDir)HalconWorker.exe;$(NativeOutputDir)*Worker.pdb;$(NativeOutputDir)opencv_world*.dll" />
+      <HalconPublishFiles Include="$(NativeOutputDir)halcon\**\*" />
     </ItemGroup>
     <Copy SourceFiles="@(NativePublishFiles)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(HalconPublishFiles)" DestinationFiles="@(HalconPublishFiles->'$(PublishDir)halcon\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
   </Target>
 </Project>

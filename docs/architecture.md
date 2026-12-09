@@ -7,27 +7,44 @@
        |  UTF-8 stdout/stderr + exit code
        +-- VisionWorker.exe --> VisionCore.lib --> OpenCV
        +-- HalconWorker.exe --> VisionCore.lib --> OpenCV + HALCON
+       +-- Python / Inference/yolo_worker.py --> Ultralytics --> ONNX Runtime / TensorRT
 
-本机进程边界是刻意设计：OpenCV 或 HALCON 的异常错误不会跨 C++/C# ABI。图像只在处理进程解码，不在 WPF 与 C++ 之间传递大字节数组。每张图像的 RAII 资源在处理结束释放，裁切进程最多处理64张、增强最多32张后退出，以限制资源驻留。
+OpenCV 或 HALCON 的异常错误由本机处理进程隔离。批处理图像在 worker 中解码，裁切进程最多处理64张、增强最多32张后退出。图像标注页用 WPF 解码当前图像，在画布上编辑原图坐标，保存后通过 YOLO 文件与处理进程衔接。
 
 ## 源码定位
 
 | 文件 | 职责 | 调试切入点 |
 | --- | --- | --- |
-| app/App.xaml | WPF 全局样式 | Button/GroupBox/TabItem |
+| app/App.xaml / app/Themes/Workspace.xaml | 全局控件和工作区导航、卡片、操作条样式 | WorkspaceNavigation、WorkspaceGroup、WorkspaceFooter |
 | app/App.xaml.cs | 应用启动 | OnStartup |
-| app/MainWindow.xaml | 完整窗口与五功能页的真实 XAML 布局 | VS Designer、XAML 编辑器 |
-| app/MainWindow.xaml.cs | 窗口逻辑、屏幕自适应、公共状态 | ApplyResponsiveLayout、Cancel_Click |
+| app/MainWindow.xaml | 主窗口和六个功能页入口 | VS Designer、XAML 编辑器 |
+| app/MainWindow.xaml.cs / MainWindow.Layout.cs | 窗口生命周期、页间切换和自适应尺寸 | MainWindow、UpdateWorkspaceLayout、ApplyResponsiveLayout |
 | app/Controls/PathField.xaml / NumberField.xaml | 公共路径和数字输入控件 | 对应代码-behind |
 | app/MainWindow.Pages.cs | 注册 XAML 控件、路径重载/同级输出目录生成、执行状态 | RegisterPages、TryAutoOutputs、RefreshAction |
-| app/MainWindow.Batch.cs | 参数快照、目录验证、任务生命周期、日志 | Collect、Validate、Run |
+| app/DatasetFiles.cs | 路径边界校验、图像扫描、类别 JSON 解析 | ValidateOutputDirectories、ListImages、ParseClassInfo |
+| app/MainWindow.Batch.cs | 参数快照、任务验证、执行、停止和日志 | Collect、Validate、Run、Cancel_Click |
+| app/MainWindow.AnnotationTypes.cs | 批处理与预览的标签类型预检 | CheckAnnotationType、CheckDatasetAnnotationTypes |
 | app/MainWindow.ImageBatches.cs | 有界分块调度、逐文件状态、崩溃恢复 | RunImageBatches、Lane |
 | app/MainWindow.Preview.cs | 文件浏览、临时预览图、类别 JSON 自动查找与列表、任务锁 | LoadPreview、LoadPreviewClasses、ShowPreviewCore |
+| app/Annotations/AnnotationEditor.xaml / .xaml.cs | 图像标注的画布、类别、文件列表和编辑历史 | Open_Click、SetImage、SaveCurrent |
+| app/Annotations/AnnotationExporter.cs | 选择范围后将已注释对象和负样本写到新目录 | Export、ReadFrames |
+| app/Annotations/TrainedModel.cs、app/Inference/yolo_worker.py | 通过独立进程加载训练模型和生成候选对象 | Open、Predict |
+| app/Annotations/AnnotationCanvas.cs / AnnotationGeometry.cs | 鼠标交互、缩放平移与像素顶点编辑 | DrawAt、GeometryAt、CommitGeometry |
+| app/Annotations/AnnotationDataset.cs / YoloAnnotationFile.cs | 图像与标签映射、类别读取、YOLO 坐标及格式转换 | Open、Read、Serialize |
+| app/Annotations/SlimSamModel.cs / SmartLabel.cs | ONNX 编码缓存、点提示、悬停请求合并及过期结果防护 | Encode、Predict、RunLatest |
+| app/Controls/CopyableText.cs | 支持文本选择和复制的只读信息控件 | OnPreviewMouseLeftButtonUp |
+| app/HalconRuntime.cs | 为转换子进程定位运行库和许可证目录 | Configure、FailureMessage |
 | app/WorkerClient.cs | 进程启动、UTF-8 双管道、退出码 | RunAsync |
 | native/core.hpp / core.cpp | 坐标模型、校验、几何裁切、文件读写 | readLabels、clipped、savePair |
 | native/worker.cpp | 裁切、增强和可视化 | tile、warp、augment、preview |
 | native/halcon_worker.cpp | HALCON 字典双向转换 | fromDict、exportYolo、sampleDict、importYolo |
 | native/NativeDependencies.props | SDK 路径与构建配置 | OpenCv* / Halcon* |
+
+## 修改入口
+
+调整控件位置或分组可从 MainWindow.xaml 和 Themes/Workspace.xaml 进入。表单字段的 `Tag` 同时是 worker 参数名。新增或重命名字段时顺着 RegisterPages → Collect → Run → WorkerClient.RunAsync → 原生入口 `wmain` 核对参数。批量任务从 RunImageBatches 生成清单，最终按图像进入 `processFile`。路径、输出冲突和类别 JSON 规则由 DatasetFiles 提供，供标注、批处理和预览调用。
+
+主窗口的运行状态在 WPF Dispatcher 上更新。WorkerClient 的逐行回调沿用调用端 Dispatcher，同一任务的计数和控件更新顺序执行。修改原生协议时，同步核对退出码以及单图和分块两种入口。
 
 ## 批处理状态机
 
@@ -54,3 +71,11 @@ stdout 使用 UTF-8，每行一个事件。常用事件：
 
 cv::Mat、vector、fstream、HALCON HTuple/HObject 均为 RAII；ROI 只在源图生命周期内使用。输出图像及标签先写临时文件，再原子式重命名到最终路径，常见异常回滚本次配对。不提供跨断电的文件系统事务保证。
 WPF 预览从临时 PNG 以 OnLoad 方式读取并 Freeze，完成后删除临时文件；只保留当前预览。窗口的最近日志缓冲为 180 行，完整日志写盘。
+
+标注页从「打开数据…」进入 AnnotationDataset.Open，再由 AnnotationEditor.ReadImage 在后台读取原图和 TXT。画布将 WPF 逻辑像素换算为原图像素边界坐标，标签保存时按原图宽高归一化。AnnotationFileSnapshot.Save 将新文本写入同目录的临时文件，检查自读取以来的磁盘改动后再替换目标文件。自动保存将尚无 TXT 的可编辑空图写成空文件。
+
+导出使用已采纳的当前图像快照，其余图像按对应文件读回。输出先写入目标位置的独立暂存目录，标注和配图全部写入后再移动成结果目录。COCO、VOC、LabelMe 和 DOTA 使用原图像素坐标，YOLO 文本使用归一化坐标。
+
+预标注按 SlimSAM 的 RGB 均值和标准差归一化，输入为 1×3×1024×1024 的 float32 张量，图像左上对齐。悬停点从原图像素转换为缩放后坐标。解码器给出候选掩码与 IoU 评分，SmartLabel 只传递包含提示点的候选。VisionWorker 的 maskShape 在去除填充后保留提示点所在的连通域，转为 Det、Seg 或 Obb 轮廓并返回原图像素坐标。掩码以临时 float32 小端文件传给 worker，完成后删除。鼠标移动或切图会使旧请求失效，用户点击采纳时才把候选加入对应图像的历史。
+
+训练模型在持久 Python 子进程中复用推理上下文。标准输入按行传递图像路径和置信度，标准输出返回 JSON 像素坐标、类别和评分。WPF 核对图像尺寸，验证候选几何，并在切图后丢弃过期结果。标准错误保留最近的诊断用于报告推理失败。候选被采纳后进入标注编辑历史。

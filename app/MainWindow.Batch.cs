@@ -3,17 +3,12 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Input;
-using System.Windows.Media;
-using System.Windows.Media.Imaging;
-using Microsoft.Win32;
 
 namespace DataEnhance;
 
 public sealed partial class MainWindow
 {
-    // Capture and validate controls before starting a batch; workers receive immutable snapshots.
+    // 在 UI 线程读取表单快照。数字按固定区域格式写入，确保 native worker 在不同区域设置下得到相同值。
     private Dictionary<string, string> Collect(Page p)
     {
         var a = new Dictionary<string, string> { { "task", TaskName },
@@ -35,106 +30,41 @@ public sealed partial class MainWindow
             a[k] = b.IsChecked == true ? "1" : "0";
         return a;
     }
-    private static string RequireDir(string s)
-    {
-        if (string.IsNullOrWhiteSpace(s) || !Directory.Exists(s))
-            throw new DirectoryNotFoundException("目录不存在：" + s);
-        return Path.GetFullPath(s);
-    }
-    private static string RequireFile(string s)
-    {
-        if (string.IsNullOrWhiteSpace(s) || !File.Exists(s))
-            throw new FileNotFoundException("文件不存在：" + s);
-        return Path.GetFullPath(s);
-    }
-    private static string FullOutput(string s)
-    {
-        if (string.IsNullOrWhiteSpace(s))
-            throw new ArgumentException("请填写输出路径");
-        return Path.GetFullPath(s);
-    }
-    private static bool Same(string a, string b) => string.Equals(Path.TrimEndingDirectorySeparator(a),
-                                                                  Path.TrimEndingDirectorySeparator(b),
-                                                                  StringComparison.OrdinalIgnoreCase);
-    // Compare whole path components, including volume roots. Reject reparse points
-    // rather than trusting a lexical comparison through junctions or symbolic links.
-    private static bool ContainsPath(string parent, string child)
-    {
-        if (Same(parent, child))
-            return true;
-        return child.StartsWith(Path.EndsInDirectorySeparator(parent) ? parent : parent + Path.DirectorySeparatorChar,
-                                StringComparison.OrdinalIgnoreCase);
-    }
-    private static bool Overlaps(string a, string b) => ContainsPath(a, b) || ContainsPath(b, a);
-    private static void RequirePlainPath(string path)
-    {
-        for (string? current = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)); current != null;
-             current = Path.GetDirectoryName(current))
-        {
-            try
-            {
-                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
-                    throw new IOException("不支持通过符号链接或目录联接处理数据：" + current);
-            }
-            catch (FileNotFoundException) { }
-            catch (DirectoryNotFoundException) { }
-        }
-    }
-    private static void ValidateOutputDirectories(string images, string labels, string outImages, string outLabels)
-    {
-        foreach (string path in new[] { images, labels, outImages, outLabels })
-            RequirePlainPath(path);
-        foreach (string output in new[] { outImages, outLabels })
-            foreach (string input in new[] { images, labels })
-                if (Overlaps(output, input))
-                    throw new ArgumentException("输入和输出目录不能相同或互相包含：" + output);
-        if (Overlaps(outImages, outLabels))
-            throw new ArgumentException("图像和标签输出目录必须分离，不能互相包含。");
-    }
-    private static List<string> Files(string dir, bool recursive = false) =>
-        Directory
-            .EnumerateFiles(dir, "*",
-                            new EnumerationOptions { RecurseSubdirectories = recursive,
-                                                     AttributesToSkip = FileAttributes.ReparsePoint,
-                                                     IgnoreInaccessible = false })
-            .Where(x => ImageExt.Contains(Path.GetExtension(x)))
-            .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-    // Reject unsafe path combinations and invalid ranges before creating any output.
+    // 创建输出目录前检查路径组合与参数范围，避免失败后留下半配对的数据。
     private void Validate(Dictionary<string, string> a, string op)
     {
         if (op == "export")
         {
-            a["hdict"] = RequireFile(a["hdict"]);
-            a["output"] = FullOutput(a["output"]);
+            a["hdict"] = DatasetFiles.RequireFile(a["hdict"]);
+            a["output"] = DatasetFiles.NormalizeOutputPath(a["output"]);
             if (a["imageOverride"] != "")
-                a["imageOverride"] = RequireDir(a["imageOverride"]);
-            RequirePlainPath(a["output"]);
-            if (a["imageOverride"] != "" && Overlaps(a["imageOverride"], a["output"]))
+                a["imageOverride"] = DatasetFiles.RequireDirectory(a["imageOverride"]);
+            DatasetFiles.RequirePlainPath(a["output"]);
+            if (a["imageOverride"] != "" && DatasetFiles.Overlaps(a["imageOverride"], a["output"]))
                 throw new ArgumentException("导出目录不能与原始图像目录重叠。");
             Directory.CreateDirectory(a["output"]);
             return;
         }
-        a["images"] = RequireDir(a["images"]);
-        a["labels"] = RequireDir(a["labels"]);
+        a["images"] = DatasetFiles.RequireDirectory(a["images"]);
+        a["labels"] = DatasetFiles.RequireDirectory(a["labels"]);
         if (op == "import")
         {
-            a["classes"] = RequireFile(a["classes"]);
+            a["classes"] = DatasetFiles.RequireFile(a["classes"]);
             if (!a["classes"].EndsWith(".json", StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("类别信息文件必须为 JSON 格式（class_info.json）。");
-            ValidateClassInfo(a["classes"]);
-            a["output"] = FullOutput(a["output"]);
+            DatasetFiles.ReadClassInfo(a["classes"]);
+            a["output"] = DatasetFiles.NormalizeOutputPath(a["output"]);
             if (!a["output"].EndsWith(".hdict", StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("输出文件扩展名必须为 .hdict");
             if (File.Exists(a["output"]))
                 throw new IOException("输出文件已存在，请指定新文件名。");
-            RequirePlainPath(a["output"]);
+            DatasetFiles.RequirePlainPath(a["output"]);
             Directory.CreateDirectory(Path.GetDirectoryName(a["output"])!);
             return;
         }
-        a["outImages"] = FullOutput(a["outImages"]);
-        a["outLabels"] = FullOutput(a["outLabels"]);
-        ValidateOutputDirectories(a["images"], a["labels"], a["outImages"], a["outLabels"]);
+        a["outImages"] = DatasetFiles.NormalizeOutputPath(a["outImages"]);
+        a["outLabels"] = DatasetFiles.NormalizeOutputPath(a["outLabels"]);
+        DatasetFiles.ValidateOutputDirectories(a["images"], a["labels"], a["outImages"], a["outLabels"]);
         if (op == "tile")
         {
             int w = int.Parse(a["width"], CultureInfo.InvariantCulture),
@@ -157,37 +87,7 @@ public sealed partial class MainWindow
         Directory.CreateDirectory(a["outImages"]);
         Directory.CreateDirectory(a["outLabels"]);
     }
-    private static void ValidateClassInfo(string path) => ReadClassInfo(path);
-
-    private static Dictionary<int, string> ReadClassInfo(string path)
-    {
-        try
-        {
-            using var document = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
-            var root = document.RootElement;
-            var ids = root.GetProperty("class_ids");
-            var names = root.GetProperty("class_names");
-            if (ids.ValueKind != System.Text.Json.JsonValueKind.Array ||
-                names.ValueKind != System.Text.Json.JsonValueKind.Array || ids.GetArrayLength() == 0 ||
-                ids.GetArrayLength() != names.GetArrayLength())
-                throw new ArgumentException("class_ids 与 class_names 必须是非空且等长的数组。");
-            var result = new Dictionary<int, string>();
-            for (int i = 0; i < ids.GetArrayLength(); i++)
-            {
-                if (!ids[i].TryGetInt32(out int v) || v < 0 || result.ContainsKey(v))
-                    throw new ArgumentException("class_ids 必须为非负、不重复的整数。");
-                if (names[i].ValueKind != System.Text.Json.JsonValueKind.String)
-                    throw new ArgumentException("class_names 必须为字符串数组。");
-                result.Add(v, names[i].GetString()!);
-            }
-            return result;
-        }
-        catch (Exception e)
-        {
-            throw new ArgumentException("类别信息 JSON 无效：" + e.Message, e);
-        }
-    }
-    // Keep a full disk log and a bounded, throttled UI tail. A log write failure is nonfatal.
+    // 磁盘记录完整日志，界面只保留限长且限频刷新的尾部。日志写入失败时仍可处理图像。
     private void Append(string msg, bool force = false)
     {
         try
@@ -229,11 +129,10 @@ public sealed partial class MainWindow
         _activePage = busy ? page : null;
         UpdateInteractionState();
     }
-    // This method and all Lane continuations execute on the WPF dispatcher. Only the
-    // external worker processes perform CPU-heavy work, so counters and UI state are serialized.
+    // 批处理协程在 Dispatcher 上合并结果。耗时的图像计算在独立进程执行，界面计数可以顺序更新。
     private async Task Run(Page page, string op)
     {
-        if (_busy || _previewBusy || page.ExecutedTasks.Contains(TaskName))
+        if (_busy || _previewBusy || _checkingHalcon || page.ExecutedTasks.Contains(TaskName))
             return;
         string runTask = TaskName;
         bool executed = false;
@@ -259,7 +158,7 @@ public sealed partial class MainWindow
             if (op != "export")
             {
                 _status.Text = "正在检查标注数据类型...";
-                files = await Task.Run(() => Files(a["images"], a.GetValueOrDefault("recursive") == "1"));
+                files = await Task.Run(() => DatasetFiles.ListImages(a["images"], a.GetValueOrDefault("recursive") == "1"));
                 if (files.Count == 0)
                     throw new ArgumentException("未找到支持的图像文件");
                 if (op == "augment" && a.GetValueOrDefault("keepEmpty") == "0")
@@ -289,9 +188,9 @@ public sealed partial class MainWindow
             }
             if (op == "import" || op == "export")
             {
-                string? mismatch = null;
+                string? mismatch = null, diagnostic = null;
                 executed = true;
-                int exit = await WorkerClient.RunAsync("HalconWorker.exe", a,
+                int exit = await WorkerClient.RunAsync(HalconRuntime.Worker, a,
                                                        line =>
                                                        {
                                                            if (line.StartsWith("TASK_MISMATCH "))
@@ -316,6 +215,8 @@ public sealed partial class MainWindow
                                                                    ok++;
                                                                if (line.StartsWith("FILE_ERROR "))
                                                                    bad++;
+                                                               if (line.StartsWith("ERROR "))
+                                                                   diagnostic = line[6..];
                                                                Append(line);
                                                            }
                                                        });
@@ -327,7 +228,10 @@ public sealed partial class MainWindow
                 if (exit != 0 && !_stopping)
                 {
                     Append($"转换进程退出码：{exit}。请检查日志及输出文件。", true);
-                    throw new IOException("转换未完整完成，详见日志。");
+                    if (exit < 0 || diagnostic?.StartsWith("HALCON:") == true ||
+                        diagnostic?.StartsWith("当前转换程序未链接") == true)
+                        executed = false;
+                    throw new IOException(HalconRuntime.FailureMessage(exit, diagnostic));
                 }
             }
             else
@@ -370,6 +274,40 @@ public sealed partial class MainWindow
             if (executed)
                 page.ExecutedTasks.Add(runTask);
             SetBusy(false);
+        }
+    }
+
+    private void Cancel_Click(object sender, RoutedEventArgs e)
+    {
+        _stopping = true;
+        _cancel.IsEnabled = false;
+        _status.Text = "正在停止（等待安全检查点）";
+        if (_cancelPath == null)
+            return;
+        try
+        {
+            // 各个 worker 在样本边界读取同一个标记，允许完成正在提交的图像与标签。
+            File.WriteAllText(_cancelPath, "cancel");
+        }
+        catch (Exception ex)
+        {
+            _stopping = false;
+            _cancel.IsEnabled = true;
+            _status.Text = "停止请求失败，请重试";
+            Append("停止标记写入失败：" + ex.Message, true);
+        }
+    }
+
+    private void OpenLog_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Directory.CreateDirectory(LogFolder);
+            Process.Start(new ProcessStartInfo(LogFolder) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, "日志目录");
         }
     }
 }

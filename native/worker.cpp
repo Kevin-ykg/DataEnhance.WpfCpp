@@ -1,4 +1,5 @@
 #include "core.hpp"
+#include <iomanip>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -8,7 +9,7 @@
 #include <set>
 #include <sstream>
 using namespace ds;
-// Cover both image boundaries; the last tile is right/bottom aligned even when stride does not divide exactly.
+// 步长无法整除时将最后一块贴到右边或底边，确保原图边缘被覆盖。
 static std::vector<int> positions(int size, int tile, int step)
 {
     std::vector<int> r;
@@ -31,7 +32,7 @@ static void output(const Args &a, fs::path src, std::wstring stem, const cv::Mat
     auto lp = fs::path(get(a, L"outLabels")) / (stem + L".txt");
     savePair(ip, lp, img, labelText(l, img.size(), t, angle, deg));
 }
-// Decode and parse once per source. Use a non-owning ROI unless a smaller image must be padded.
+// 每张源图只解码并解析一次。正常裁切使用引用原缓冲区的 ROI，小图需要分配补边缓冲区。
 static int tile(const Args &a, fs::path src, const cv::Mat &img, const Labels &labels, Task t, bool deg, int &produced)
 {
     int w = integer(a, L"width", 640, 1, 8192), h = integer(a, L"height", 640, 1, 8192),
@@ -80,7 +81,7 @@ static int tile(const Args &a, fs::path src, const cv::Mat &img, const Labels &l
     }
     return count;
 }
-// Apply the identical affine/projective transform to the pixels and every object vertex.
+// 像素与标注顶点使用同一仿射或透视矩阵，变换后的轮廓仍对齐目标。
 static void warp(cv::Mat &image, Labels &labels, const cv::Mat &m, bool perspective, cv::Mat &dst)
 {
     if (perspective)
@@ -99,7 +100,7 @@ static void warp(cv::Mat &image, Labels &labels, const cv::Mat &m, bool perspect
     std::swap(image, dst);
     labels = clipped(labels, Task::Seg, {0, 0, float(image.cols), float(image.rows)}, 0);
 }
-// Generate one sample at a time, bounding memory independently of the requested augmentation count.
+// 逐张生成增强样本，降低增强倍数增加时的峰值内存。
 static int augment(const Args &a, fs::path src, const cv::Mat &original, const Labels &labels, Task t, bool deg,
                    int &produced)
 {
@@ -140,7 +141,7 @@ static int augment(const Args &a, fs::path src, const cv::Mat &original, const L
         for (int i = 1; i <= n; i++)
         {
             checkCancel(a);
-            // Reuse image/warp/noise storage without changing RNG draws, transform order or interpolation.
+            // 复用图像、变换和噪声缓冲区。随机数调用顺序、变换顺序及插值方式决定可复现性。
             original.copyTo(image);
             l = labels;
             selected.clear();
@@ -250,7 +251,7 @@ static int augment(const Args &a, fs::path src, const cv::Mat &original, const L
     }
     return count;
 }
-// Scale only the displayed preview before drawing; the input image and labels are never modified.
+// 绘制前只缩放预览图，从原图像素坐标换算叠加轮廓。
 static int preview(const Args &a, const cv::Mat &image, const Labels &labels)
 {
     double scale = std::min(1., 1600. / std::max(image.cols, image.rows));
@@ -282,17 +283,85 @@ static int preview(const Args &a, const cv::Mat &image, const Labels &labels)
     return 1;
 }
 
-// One image is decoded once; its resources are freed before the next manifest entry.
-// Standalone CLI mode and chunk mode share exactly the same algorithms.
+// 从提示点所在的连通域生成原图像素坐标。缩放尺寸是模型输入中去除填充后的宽高。
+static int maskShape(const Args &a, Task t)
+{
+    constexpr int inputSize = 1024;
+    int maskWidth = integer(a, L"maskWidth", 256, 1, inputSize);
+    int maskHeight = integer(a, L"maskHeight", 256, 1, inputSize);
+    int scaledWidth = integer(a, L"scaledWidth", 1, 1, inputSize);
+    int scaledHeight = integer(a, L"scaledHeight", 1, 1, inputSize);
+    int width = integer(a, L"width", 1, 1, INT_MAX);
+    int height = integer(a, L"height", 1, 1, INT_MAX);
+    int x = std::min(scaledWidth - 1, int(number(a, L"seedX", 0, 0, scaledWidth)));
+    int y = std::min(scaledHeight - 1, int(number(a, L"seedY", 0, 0, scaledHeight)));
+    fs::path path = get(a, L"mask");
+    cv::Mat logits(maskHeight, maskWidth, CV_32FC1);
+    auto bytes = logits.total() * logits.elemSize();
+    if (fs::file_size(path) != bytes ||
+        !std::ifstream(path, std::ios::binary).read(reinterpret_cast<char *>(logits.data),
+                                                 static_cast<std::streamsize>(bytes)) ||
+        !cv::checkRange(logits))
+        throw std::runtime_error("Invalid float32 mask");
+
+    cv::Mat upsampled, component;
+    cv::resize(logits, upsampled, {inputSize, inputSize}, 0, 0, cv::INTER_LINEAR);
+    cv::compare(upsampled(cv::Rect(0, 0, scaledWidth, scaledHeight)), 0, component, cv::CMP_GT);
+    if (!component.at<unsigned char>(y, x))
+        return 0;
+    cv::floodFill(component, {x, y}, 127, nullptr, 0, 0, 8);
+    cv::compare(component, 127, component, cv::CMP_EQ);
+
+    float sx = float(width) / scaledWidth, sy = float(height) / scaledHeight;
+    Poly shape;
+    if (t == Task::Det)
+    {
+        auto r = cv::boundingRect(component);
+        shape = corners(r.x * sx, r.y * sy, (r.x + r.width) * sx, (r.y + r.height) * sy);
+    }
+    else
+    {
+        std::vector<std::vector<cv::Point>> contours;
+        cv::findContours(component, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+        if (contours.empty())
+            return 0;
+        const auto &outline = contours.front();
+        std::vector<cv::Point> simplified;
+        if (t == Task::Seg)
+            cv::approxPolyDP(outline, simplified, std::clamp(cv::arcLength(outline, true) * .002, .8, 3.), true);
+        const auto &selected = t == Task::Seg ? simplified : outline;
+        for (const auto &p : selected)
+            shape.emplace_back((p.x + .5f) * sx, (p.y + .5f) * sy);
+        if (shape.size() < 3)
+            return 0;
+        if (t == Task::Obb)
+        {
+            auto fitted = clipped({{0, shape}}, t, {0, 0, float(width), float(height)}, 0);
+            if (fitted.empty())
+                return 0;
+            shape = std::move(fitted.front().points);
+        }
+    }
+    std::ostringstream row;
+    row.imbue(std::locale::classic());
+    row << "SHAPE" << std::setprecision(9);
+    for (auto p : shape)
+        row << ' ' << p.x << ' ' << p.y;
+    line(row.str());
+    return 1;
+}
+
+// 单图 CLI 和批次清单共用此入口。每张图的解码缓冲区在处理下一行前释放。
 static int processFile(const Args &a, int &produced)
 {
     checkCancel(a);
     auto op = get(a, L"op");
     auto t = task(a);
+    if (op == L"maskShape")
+        return maskShape(a, t);
     bool deg = flag(a, L"degrees");
     fs::path src = get(a, L"image");
-    // Cropped negative samples already named *_empty are never augmented.
-    // If retained, preserve the original bytes and filename as one image/label pair.
+    // 带 _empty 后缀的裁切负样本按规则跳过。选择保留时，按原名和原字节复制一对图像及标签。
     if (op == L"augment")
     {
         auto stem = src.stem().wstring();
@@ -332,10 +401,8 @@ static std::string singleLine(std::string s)
     return s;
 }
 
-// Manifest row: id<TAB>image<TAB>label<TAB>outImages<TAB>outLabels.
-// A bounded chunk amortizes process/DLL startup but preserves per-file exception boundaries.
-// FILE_BEGIN is flushed before any writes: the parent can isolate a native crash and resume
-// later rows, without re-running an image whose output may already have been committed.
+// 清单以制表符分隔 ID、图像路径、标签路径、图像输出目录和标签输出目录。
+// 有界分块复用进程，异常按图像隔离。开始写输出前先发送 FILE_BEGIN，供父进程定位中断位置。
 static int processBatch(const Args &base)
 {
     auto op = get(base, L"op");

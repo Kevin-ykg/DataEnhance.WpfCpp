@@ -7,13 +7,27 @@ namespace DataEnhance;
 
 public sealed partial class MainWindow
 {
-    /// <summary>Map XAML form controls to worker protocol keys declared in their Tag attributes.
-    /// This keeps all visible layout in XAML and all behavior in the code-behind.</summary>
+    private readonly Dictionary<string, Page> _pages = new();
+
+    private sealed class Page
+    {
+        public readonly List<UIElement> Inputs = new();
+        public readonly Dictionary<string, TextBox> Fields = new();
+        public readonly Dictionary<string, CheckBox> Checks = new();
+        public readonly Dictionary<string, (double Min, double Max, bool Int)> Rules = new();
+        // Det、Seg、Obb 分别记录执行状态。重载路径会清除该页所有任务类型的记录。
+        public readonly HashSet<string> ExecutedTasks = new(StringComparer.Ordinal);
+        public Button? StartButton;
+        public TextBox? ExecutionStatus;
+    }
+
+    /// <summary>从 XAML 的 Tag 注册表单字段。字段名直接对应 worker 参数，卡片和容器仅影响布局。</summary>
     private void RegisterPages()
     {
         foreach (TabItem tab in _tabs.Items)
         {
-            string key = (string)tab.Tag;
+            if (tab.Tag is not string key)
+                continue;
             var page = new Page();
             _pages.Add(key, page);
             Visit((DependencyObject)tab.Content, page, key);
@@ -56,10 +70,10 @@ public sealed partial class MainWindow
         }
         else if (node is Button button && Equals(button.Tag, "start"))
             page.StartButton = button;
-        else if (node is TextBlock text && Equals(text.Tag, "executionStatus"))
+        else if (node is TextBox text && Equals(text.Tag, "executionStatus"))
             page.ExecutionStatus = text;
 
-        if (op == "preview" && node is UIElement input && (node is Button || node is TextBox))
+        if (op == "preview" && node is UIElement input && (node is Button || node is TextBox and not Controls.CopyableText))
             page.Inputs.Add(input);
 
         foreach (var child in LogicalTreeHelper.GetChildren(node))
@@ -67,8 +81,7 @@ public sealed partial class MainWindow
                 Visit(obj, page, op);
     }
 
-    /// <summary>Create separate sibling outputs as soon as both valid source directories
-    /// are selected. An explicit output edit is preserved until an input is reloaded.</summary>
+    /// <summary>两个源目录有效时创建同级输出目录。手动输出路径保留到下次重载输入。</summary>
     private void TryAutoOutputs(Page page, string op)
     {
         string img = page.Fields["images"].Text.Trim(), lbl = page.Fields["labels"].Text.Trim();
@@ -84,7 +97,7 @@ public sealed partial class MainWindow
                 throw new IOException("原始目录为磁盘根目录，无法自动生成同级输出目录。");
             string suffix = op == "tile" ? "crop" : "aug";
             string oi = Path.Combine(ip, "images_" + suffix), ol = Path.Combine(lp, "labels_" + suffix);
-            try { ValidateOutputDirectories(img, lbl, oi, ol); }
+            try { DatasetFiles.ValidateOutputDirectories(img, lbl, oi, ol); }
             catch (Exception ex) { throw new IOException("自动输出目录与原始数据冲突或不安全：" + ex.Message, ex); }
             Directory.CreateDirectory(oi);
             Directory.CreateDirectory(ol);
@@ -95,6 +108,9 @@ public sealed partial class MainWindow
         {
             page.Fields["outImages"].Text = "";
             page.Fields["outLabels"].Text = "";
+            // 日志默认折叠。路径冲突时展开，用户可以继续填写独立的输出目录。
+            if (!_busy)
+                _logExpander.IsExpanded = true;
             Append("自动生成输出目录失败：" + ex.Message + " 可手动指定输出目录。", true);
         }
     }
@@ -104,7 +120,7 @@ public sealed partial class MainWindow
         if (page.StartButton == null)
             return;
         bool executed = page.ExecutedTasks.Contains(TaskName);
-        page.StartButton.IsEnabled = !executed && !_busy && !_previewBusy;
+        page.StartButton.IsEnabled = !executed && !_busy && !_previewBusy && !_checkingHalcon;
         page.StartButton.ToolTip = _busy ? "已有任务在执行，请等待完成或停止后再启动。" :
             executed ? "已执行过。重新选择或修改路径后才能再次执行。" : null;
         if (page.ExecutionStatus != null)
@@ -116,11 +132,11 @@ public sealed partial class MainWindow
         }
     }
 
-    // Batch and preview are independent operations, but only one batch may run.
-    // Recompute the combined state whenever either operation starts or ends.
+    // 同时考虑批处理和预览的状态，避免一方结束时解锁另一方正在使用的输入。
     private void UpdateInteractionState()
     {
         _tabs.IsEnabled = CanBrowseDuringBatch;
+        _annotationTab.IsEnabled = !_busy;
         _task.IsEnabled = !_busy && !_previewBusy;
         _obb.IsEnabled = !_busy && !_previewBusy;
         _cancel.IsEnabled = _busy && !_stopping;

@@ -8,10 +8,18 @@ Add-Type -AssemblyName System.Windows.Forms
 $p=Start-Process -FilePath "$root\release\DataEnhance.exe" -WorkingDirectory "$root\release" -WindowStyle Hidden -PassThru
 function Assert($c,$m){if(!$c){throw "ASSERT: $m"}}
 try{
-    Start-Sleep -Seconds 2
-    $p.Refresh()
-    Assert (!$p.HasExited -and $p.MainWindowHandle-ne0) 'WPF startup'
-    $w=[Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+    $deadline=[DateTime]::UtcNow.AddSeconds(10)
+    $state=$null
+    do{
+        Start-Sleep -Milliseconds 200
+        $p.Refresh()
+        if($p.HasExited){break}
+        if($p.MainWindowHandle-ne0 -and $p.MainWindowTitle -like 'YOLO 数据处理工具集*'){
+            $w=[Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+            $null=$w.TryGetCurrentPattern([Windows.Automation.WindowPattern]::Pattern,[ref]$state)
+        }
+    }until($state -or [DateTime]::UtcNow-ge$deadline)
+    Assert ($null-ne$state) 'WPF window automation startup'
     $screen=[Windows.Forms.Screen]::FromHandle($p.MainWindowHandle).WorkingArea
     $bounds=$w.Current.BoundingRectangle
     # A maximized HWND can include a few pixels of invisible resize frame.
@@ -22,7 +30,6 @@ try{
         $e=$w.FindFirst([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.AndCondition]::new($n,$t))
         if($null-eq$e){throw "UI element not found: $name"};return $e
     }
-    $state=$w.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern)
     $state.SetWindowVisualState([Windows.Automation.WindowVisualState]::Normal)
     Start-Sleep -Milliseconds 400
     $transform=$w.GetCurrentPattern([Windows.Automation.TransformPattern]::Pattern)
@@ -31,16 +38,27 @@ try{
     $transform.Move($screen.Left+8,$screen.Top+8)
     Start-Sleep -Milliseconds 500
     $bounds=$w.Current.BoundingRectangle
-    $names=@('HALCON 转 YOLO','YOLO 转 HALCON','图像裁切','数据增强','标注可视化')
+    $names=@('图像标注','HALCON 转 YOLO','YOLO 转 HALCON','图像裁切','数据增强','标注可视化')
+    $actions=@{
+        '图像标注'='打开数据…'
+        'HALCON 转 YOLO'='开始转换'
+        'YOLO 转 HALCON'='开始转换'
+        '图像裁切'='开始裁切'
+        '数据增强'='开始数据增强'
+        '标注可视化'='加载数据'
+    }
     foreach($name in $names){
        $tab=Find $name ([Windows.Automation.ControlType]::TabItem)
        $tab.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
        Start-Sleep -Milliseconds 120
-       if($name -in @('图像裁切','数据增强')){
-           $action=if($name -eq '图像裁切'){'开始裁切'}else{'开始数据增强'}
-           $button=Find $action ([Windows.Automation.ControlType]::Button)
-           $bb=$button.Current.BoundingRectangle
-           Assert (!$button.Current.IsOffscreen -and $bb.Left-ge$bounds.Left -and $bb.Right-le$bounds.Right -and $bb.Top-ge$bounds.Top -and $bb.Bottom-le$bounds.Bottom) "fixed action visible: $action"
+       $action=$actions[$name]
+       $button=Find $action ([Windows.Automation.ControlType]::Button)
+       $bb=$button.Current.BoundingRectangle
+       Assert (!$button.Current.IsOffscreen -and $bb.Left-ge$bounds.Left -and $bb.Right-le$bounds.Right -and $bb.Top-ge$bounds.Top -and $bb.Bottom-le$bounds.Bottom) "fixed action visible: $name / $action"
+       if($name -eq '图像标注'){
+           $canvas=Find '标注画布' ([Windows.Automation.ControlType]::Custom)
+           $cb=$canvas.Current.BoundingRectangle
+           Assert ($cb.Height -gt 160) "annotation workspace fits resized window: window=$bounds, canvas=$cb"
        }
     }
     # The embedded executable icon can be extracted; its 16–256px source is in Assets.
@@ -48,7 +66,7 @@ try{
     $icon=[Drawing.Icon]::ExtractAssociatedIcon("$root\release\DataEnhance.exe")
     Assert ($null-ne$icon) 'executable icon'
     $icon.Dispose()
-    $report="Window work area: $screen; resized bounds: $bounds; 5 tabs accessible; fixed actions visible; exe icon extracted."
+    $report="Window work area: $screen; resized bounds: $bounds; $($names.Count) tabs accessible; fixed actions visible; exe icon extracted."
     Set-Content "$run\results.txt" $report -Encoding utf8
     Write-Host "LAYOUT CHECKS PASSED: $report"
 }finally{

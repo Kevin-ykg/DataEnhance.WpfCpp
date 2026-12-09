@@ -1,7 +1,7 @@
-// Optional SDK fallback: the main application remains usable for OpenCV tasks.
+// HALCON SDK 可选。缺少 SDK 时由此程序提供转换错误信息。
 #include <iostream>
 int wmain()
 {
-    std::cout << "ERROR HALCON SDK was not configured at build time. Configure HALCONROOT and rebuild.\n";
+    std::cout << "ERROR 当前转换程序未链接 HALCON SDK。请在 build.local.props 中设置 HalconRoot，再重新构建。\n";
     return 1;
 }

@@ -3,7 +3,7 @@ using System.Windows.Controls;
 
 namespace DataEnhance.Controls;
 
-/// <summary>Numeric form field. Validation metadata lives alongside its XAML declaration.</summary>
+/// <summary>数值输入控件。上下限和整数规则由表单 XAML 声明，提交时统一校验。</summary>
 public partial class NumberField : UserControl
 {
     public static readonly DependencyProperty TitleProperty =
