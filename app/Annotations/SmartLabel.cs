@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.IO;
 using System.Windows;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 
@@ -8,13 +9,14 @@ namespace DataEnhance.Annotations;
 
 internal sealed class SmartLabel
 {
-    private sealed record Request(SlimSamModel Model, BitmapSource Image, AnnotationTask Task, Point Target);
+    private sealed record Request(PointPromptModel Model, BitmapSource Image, AnnotationTask Task, Point Target,
+                                  bool SmallTarget, int Offset);
 
     private readonly DispatcherTimer _settle = new() { Interval = TimeSpan.FromMilliseconds(140) };
     private Request? _latest;
     private bool _ready, _running;
     private Point[]? _proposal;
-    internal SlimSamModel? Model { get; private set; }
+    internal PointPromptModel? Model { get; private set; }
     internal event Action<Point[]?>? ProposalChanged;
     internal event Action<string>? Failed;
     internal event Action<string>? StatusChanged;
@@ -26,7 +28,7 @@ internal sealed class SmartLabel
         _ = RunLatest();
     };
 
-    internal void SetModel(SlimSamModel? next)
+    internal void SetModel(PointPromptModel? next)
     {
         Reset();
         var previous = Model;
@@ -35,15 +37,17 @@ internal sealed class SmartLabel
             _ = Task.Run(previous.Dispose);
     }
 
-    internal void Aim(BitmapSource image, AnnotationTask task, Point point)
+    private static bool SamePixel(Point a, Point b) => (int)a.X == (int)b.X && (int)a.Y == (int)b.Y;
+
+    internal void Aim(BitmapSource image, AnnotationTask task, Point point, bool smallTarget, int offset)
     {
         if (Model == null)
             return;
-        if (_latest is Request old && ReferenceEquals(old.Image, image) &&
-            (old.Target - point).LengthSquared < 4)
+        if (_latest is Request old && ReferenceEquals(old.Image, image) && old.SmallTarget == smallTarget &&
+            old.Offset == offset && (smallTarget ? SamePixel(old.Target, point) : (old.Target - point).LengthSquared < 4))
             return;
         Reset();
-        _latest = new(Model, image, task, point);
+        _latest = new(Model, image, task, point, smallTarget, offset);
         _settle.Start();
     }
 
@@ -61,8 +65,15 @@ internal sealed class SmartLabel
         return hadTarget;
     }
 
-    internal Point[]? At(Point point, double tolerance) =>
-        _latest is Request request && (request.Target - point).Length <= tolerance ? _proposal : null;
+    internal Point[]? At(Point point, double tolerance)
+    {
+        if (_latest is not Request request || _proposal == null)
+            return null;
+        // 内缩后原悬停点可能落在轮廓之外。仍允许采纳原像素位置对应的候选。
+        bool hit = request.Offset != 0 ? SamePixel(request.Target, point) :
+            (request.Target - point).Length <= tolerance && AnnotationGeometry.Hits(_proposal, point, 0);
+        return hit ? _proposal : null;
+    }
 
     private async Task RunLatest()
     {
@@ -73,23 +84,35 @@ internal sealed class SmartLabel
         try
         {
             StatusChanged?.Invoke("正在生成候选轮廓…");
-            var mask = await Task.Run(() => request.Model.Predict(request.Image, request.Target));
-            // 每次只跑一个请求。鼠标移动、切图或换模型后，旧结果不进入画布。
+            (Point[]? Shape, bool Removed) result = default;
+            if (request.SmallTarget)
+            {
+                var region = PointPromptModel.DetailRegion(request.Image, request.Target);
+                byte[] rgb = await Task.Run(() => ReadRgb(request.Image, region));
+                if (!ReferenceEquals(_latest, request))
+                    return;
+                result = await Trace(request, region, null, rgb);
+            }
             if (!ReferenceEquals(_latest, request))
                 return;
-            if (mask == null)
+            // 稳定的高对比度小目标可直接用源像素提取。其余目标交给局部或整图的点提示模型。
+            if (result.Shape == null && !result.Removed)
             {
-                StatusChanged?.Invoke("当前位置没有候选轮廓。");
-                return;
+                var mask = await Task.Run(() => request.Model.Predict(request.Image, request.Target, request.SmallTarget));
+                if (!ReferenceEquals(_latest, request))
+                    return;
+                if (mask != null)
+                    result = await Trace(request, mask.Region, mask, null);
             }
-            var shape = await Trace(mask, request);
+            // 每次只跑一个请求。鼠标移动、切图或换模型后，旧结果不进入画布。
             if (ReferenceEquals(_latest, request))
             {
-                _proposal = shape;
-                if (shape != null)
-                    ProposalChanged?.Invoke(shape);
+                _proposal = result.Shape;
+                if (_proposal != null)
+                    ProposalChanged?.Invoke(_proposal);
                 else
-                    StatusChanged?.Invoke("当前位置没有可用的标注轮廓。");
+                    StatusChanged?.Invoke(result.Removed ? "内缩后没有剩余轮廓，请减小内缩像素数。" :
+                        "当前位置没有可用的标注轮廓。");
             }
         }
         catch (Exception ex)
@@ -105,40 +128,76 @@ internal sealed class SmartLabel
         }
     }
 
-    private static async Task<Point[]?> Trace(PromptMask mask, Request request)
+    private static byte[] ReadRgb(BitmapSource image, Int32Rect region)
+    {
+        var pixels = new byte[region.Width * region.Height * 3];
+        var source = new CroppedBitmap(image, region);
+        new FormatConvertedBitmap(source, PixelFormats.Rgb24, null, 0).CopyPixels(pixels, region.Width * 3, 0);
+        return pixels;
+    }
+
+    private static async Task<(Point[]? Shape, bool Removed)> Trace(Request request, Int32Rect region, PromptMask? mask, byte[]? rgb)
     {
         string path = Path.Combine(Path.GetTempPath(), $"DataEnhance_mask_{Guid.NewGuid():N}.bin");
         try
         {
-            // 文件中依次存放 float32 小端掩码值。原生 worker 负责连通域、轮廓与旋转框拟合。
-            var bytes = new byte[mask.Logits.Length * sizeof(float)];
-            Buffer.BlockCopy(mask.Logits, 0, bytes, 0, bytes.Length);
-            await File.WriteAllBytesAsync(path, bytes);
             var args = new Dictionary<string, string>
             {
-                ["op"] = "maskShape", ["task"] = request.Task.ToString(), ["mask"] = path,
-                ["maskWidth"] = Format(mask.Width), ["maskHeight"] = Format(mask.Height),
-                ["scaledWidth"] = Format(mask.ScaledWidth), ["scaledHeight"] = Format(mask.ScaledHeight),
-                ["width"] = Format(request.Image.PixelWidth), ["height"] = Format(request.Image.PixelHeight),
-                ["seedX"] = Format(mask.Seed.X), ["seedY"] = Format(mask.Seed.Y)
+                ["op"] = "maskShape", ["task"] = request.Task.ToString(),
+                ["width"] = Format(region.Width), ["height"] = Format(region.Height),
+                ["smallTarget"] = request.SmallTarget ? "1" : "0"
             };
+            if (request.Offset != 0)
+            {
+                args["contourOffset"] = Format(request.Offset);
+                args["regionX"] = Format(region.X);
+                args["regionY"] = Format(region.Y);
+                args["imageWidth"] = Format(request.Image.PixelWidth);
+                args["imageHeight"] = Format(request.Image.PixelHeight);
+            }
+            if (rgb != null || request.Offset != 0)
+            {
+                args["sourceSeedX"] = Format(Math.Clamp((int)request.Target.X - region.X, 0, region.Width - 1));
+                args["sourceSeedY"] = Format(Math.Clamp((int)request.Target.Y - region.Y, 0, region.Height - 1));
+            }
+            if (rgb != null)
+            {
+                await File.WriteAllBytesAsync(path, rgb);
+                args["detailRgb"] = path;
+            }
+            else if (mask != null)
+            {
+                // 掩码存为 float32 小端值，worker 将点所在的掩码区域换成轮廓。
+                var bytes = new byte[mask.Logits.Length * sizeof(float)];
+                Buffer.BlockCopy(mask.Logits, 0, bytes, 0, bytes.Length);
+                await File.WriteAllBytesAsync(path, bytes);
+                args["mask"] = path;
+                args["maskWidth"] = Format(mask.Width);
+                args["maskHeight"] = Format(mask.Height);
+                args["scaledWidth"] = Format(mask.ScaledWidth);
+                args["scaledHeight"] = Format(mask.ScaledHeight);
+                args["seedX"] = Format(mask.Seed.X);
+                args["seedY"] = Format(mask.Seed.Y);
+            }
             string? row = null, error = null;
+            bool removed = false;
             int exit = await WorkerClient.RunAsync("VisionWorker.exe", args, line =>
             {
                 if (line.StartsWith("SHAPE ")) row = line[6..];
                 if (line.StartsWith("ERROR ")) error = line[6..];
+                if (line == "OFFSET_EMPTY") removed = true;
             });
             if (exit != 0)
                 throw new IOException(error ?? $"掩码处理进程退出，代码为 {exit}。");
             if (row == null)
-                return null;
+                return (null, removed);
             double[] coords = row.Split(' ', StringSplitOptions.RemoveEmptyEntries)
                 .Select(value => double.Parse(value, CultureInfo.InvariantCulture)).ToArray();
             var points = new Point[coords.Length / 2];
             for (int i = 0; i < points.Length; i++)
-                points[i] = new(coords[2 * i], coords[2 * i + 1]);
-            return AnnotationGeometry.IsEditableShape(request.Task, points,
-                new Size(request.Image.PixelWidth, request.Image.PixelHeight)) ? points : null;
+                points[i] = new(coords[2 * i] + region.X, coords[2 * i + 1] + region.Y);
+            return (AnnotationGeometry.IsEditableShape(request.Task, points,
+                new Size(request.Image.PixelWidth, request.Image.PixelHeight)) ? points : null, false);
         }
         finally
         {

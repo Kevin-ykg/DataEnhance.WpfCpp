@@ -33,8 +33,13 @@
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </Content>
     <Content Include="..\build\SlimSAM\*.onnx;..\build\SlimSAM\*.txt"
-             Condition="Exists('..\build\SlimSAM\vision_encoder_quantized.onnx')">
+             Condition="Exists('..\build\SlimSAM\vision_encoder_quantized.onnx') Or Exists('..\build\SlimSAM\vision_encoder.onnx')">
       <Link>Models\SlimSAM\%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+    <Content Include="..\build\PointPromptModels\**\*.onnx;..\build\PointPromptModels\**\*.onnx_data;..\build\PointPromptModels\**\*.txt">
+      <Link>Models\%(RecursiveDir)%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </Content>

@@ -15,7 +15,7 @@
 smoke.ps1 也可通过 -Configuration Debug 验证 Debug native 依赖和功能。
 annotation_smoke.ps1 启动对应配置的 WPF 程序，验证三种标注的绘制、保存和原生预览，以及撤销、自动保存和坏标签保护。测试在前台窗口内移动鼠标，结束时恢复鼠标位置。
 annotation_export_smoke.ps1 验证空图切出标注页时写出空 TXT，检查五种导出格式、几何和类别，以及仅导出当前图像时使用内存中的编辑结果。
-构建输出含 SlimSAM 时，smart_label_smoke.ps1 验证真实模型的悬停位置、候选预览、采纳和 YOLO 保存回读。
+smart_label_smoke.ps1 可用 `-ModelName` 选择 SlimSAM、SAM2.1-Tiny 或 SAM2.1-Small，验证悬停、采纳和 YOLO 保存回读。`-Scenario SmallTarget` 用 4096×3072 合成图验证 6 像素宽的 L 形轮廓，`-Scenario LocalModel` 检查颜色提取条件不满足时的局部模型路径与坐标回写。
 如没有 HALCON SDK/许可证，需明确使用 -SkipHalcon；此时仅验证 OpenCV 功能，不代表转换通过。
 直接运行原生转换测试时，可将发布包的 `halcon/bin/x64-win64` 加入当前测试进程的 PATH，并通过本机 HALCON 安装或 `HALCON_LICENSE_FILE` 提供许可证。WPF 会为它启动的转换进程配置运行库路径。
 测试脚本自动在 tests 的时间戳目录生成合成图片、标注和日志，无真实生产数据上传。

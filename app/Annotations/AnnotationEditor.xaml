@@ -77,7 +77,13 @@
                         </MenuItem>
                         <MenuItem x:Name="LoadModel" Header="模型">
                             <MenuItem Header="加载训练模型…" Click="LoadTrainedModel_Click" ToolTip="YOLO ONNX 或 TensorRT engine" />
-                            <MenuItem Header="加载点提示模型…" Click="LoadModel_Click" ToolTip="SlimSAM ONNX 模型目录" />
+                            <MenuItem x:Name="PointPromptModels" Header="加载点提示模型">
+                                <MenuItem Header="SAM 2.1 Tiny（默认）" Tag="SAM2.1-Tiny" Click="SelectPointPromptModel_Click" />
+                                <MenuItem Header="SAM 2.1 Small" Tag="SAM2.1-Small" Click="SelectPointPromptModel_Click" />
+                                <MenuItem Header="SlimSAM（轻量）" Tag="SlimSAM" Click="SelectPointPromptModel_Click" />
+                                <Separator />
+                                <MenuItem Header="选择模型目录…" Click="LoadModel_Click" />
+                            </MenuItem>
                             <Separator />
                             <MenuItem Header="设置 Python 环境…" Click="ConfigurePython_Click" />
                         </MenuItem>
@@ -218,6 +224,32 @@
         <Border Grid.Row="2" Background="White" BorderBrush="#D2DCE7" BorderThickness="1" CornerRadius="5"
                 Padding="9,5" Margin="0,7,0,0">
             <StackPanel>
+                <WrapPanel x:Name="SmartOptions" Visibility="Collapsed" Margin="0,0,0,3">
+                    <c:CopyableText x:Name="SmartModelName" Style="{StaticResource Caption}" Margin="0,0,12,0" />
+                    <CheckBox x:Name="SmallTarget" Content="小目标细化" Click="SmallTarget_Click"
+                              ToolTip="在鼠标周围编码局部图像，并细化边缘清楚的小目标。" />
+                    <StackPanel Orientation="Horizontal">
+                        <StackPanel.Style>
+                            <Style TargetType="StackPanel">
+                                <Setter Property="Visibility" Value="Collapsed" />
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsChecked, ElementName=SmallTarget}" Value="True">
+                                        <Setter Property="Visibility" Value="Visible" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </StackPanel.Style>
+                        <ComboBox x:Name="ContourOffsetMode" SelectedIndex="0" SelectionChanged="ContourOffset_Changed"
+                                  AutomationProperties.Name="小目标轮廓偏移方向">
+                            <ComboBoxItem Content="原轮廓" />
+                            <ComboBoxItem Content="外扩" />
+                            <ComboBoxItem Content="内缩" />
+                        </ComboBox>
+                        <TextBox x:Name="ContourOffsetPixels" Text="1" Width="52" TextChanged="ContourOffset_Changed"
+                                 AutomationProperties.Name="小目标轮廓偏移像素数" ToolTip="输入原图的整数像素数" />
+                        <c:CopyableText Text="原图 px" VerticalAlignment="Center" />
+                    </StackPanel>
+                </WrapPanel>
                 <WrapPanel x:Name="PredictOptions" Visibility="Collapsed" Margin="0,0,0,3">
                     <c:CopyableText x:Name="ModelStatus" Style="{StaticResource Caption}" Margin="0,0,12,0" />
                     <c:CopyableText Text="置信度" VerticalAlignment="Center" />

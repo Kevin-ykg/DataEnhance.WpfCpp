@@ -17,7 +17,17 @@
 
 构建完整解决方案时，HalconWorker 从 HalconRoot 暂存 HALCON x64 转换所需的 DLL，WPF 构建和发布将其复制至 halcon/bin/x64-win64。发布包不从 SDK 复制许可证。构建时可单独传入 -HalconRoot 指向选定的 SDK。
 
-SlimSAM 的 CPU 推理使用 NuGet 的 Microsoft.ML.OnnxRuntime。可将模型的两个 ONNX 文件及许可证放入 build/SlimSAM，以便自动复制到发布目录 Models/SlimSAM。也可从标注页直接加载其他本地模型目录。 [ONNX 模型来源](https://huggingface.co/Xenova/slimsam-77-uniform)
+### 点提示模型部署
+
+点提示通过 NuGet 的 Microsoft.ML.OnnxRuntime 在 CPU 上运行。构建时把下表中的目录内容复制到程序的 `Models/` 下。SAM 2.1 的 `vision_encoder.onnx` 和 `prompt_encoder_mask_decoder.onnx` 各自需要同名的 `.onnx_data` 文件。保留模型目录内的许可证和来源记录。
+
+| 模型 | 构建暂存目录 | ONNX 来源 |
+| --- | --- | --- |
+| SAM 2.1 Tiny | `build/PointPromptModels/SAM2.1-Tiny/` | [ONNX Community 固定版本](https://huggingface.co/onnx-community/sam2.1-hiera-tiny-ONNX/tree/b9034919d2d898944252ac8984061e0efa48ed21/onnx) |
+| SAM 2.1 Small | `build/PointPromptModels/SAM2.1-Small/` | [ONNX Community 固定版本](https://huggingface.co/onnx-community/sam2.1-hiera-small-ONNX/tree/e0218acf80c8609ba2c7e53ef9666927653193fa/onnx) |
+| SlimSAM | `build/SlimSAM/` | [Xenova SlimSAM ONNX](https://huggingface.co/Xenova/slimsam-77-uniform/tree/main/onnx) |
+
+### 训练模型预标注部署
 
 训练模型预标注会发布 Inference/yolo_worker.py，使用选定的 Python 环境中的 Ultralytics、PyTorch 和推理运行时。可以在 build/YoloRuntime/python-path.txt 写入本机 Python 的绝对路径，或运行后在标注页设置。已有兼容的本地 ONNX Runtime 包可暂存于 build/YoloRuntime/python-packages。附带包仅供 Windows x64 的 Python 3.10 使用，用户环境中已有的包优先。TensorRT 依赖安装在相应的 Python 和 CUDA 环境中。 [Ultralytics 推理依赖](https://docs.ultralytics.com/integrations/tensorrt)
 

@@ -31,7 +31,7 @@ OpenCV 或 HALCON 的异常错误由本机处理进程隔离。批处理图像�
 | app/Annotations/TrainedModel.cs、app/Inference/yolo_worker.py | 通过独立进程加载训练模型和生成候选对象 | Open、Predict |
 | app/Annotations/AnnotationCanvas.cs / AnnotationGeometry.cs | 鼠标交互、缩放平移与像素顶点编辑 | DrawAt、GeometryAt、CommitGeometry |
 | app/Annotations/AnnotationDataset.cs / YoloAnnotationFile.cs | 图像与标签映射、类别读取、YOLO 坐标及格式转换 | Open、Read、Serialize |
-| app/Annotations/SlimSamModel.cs / SmartLabel.cs | ONNX 编码缓存、点提示、悬停请求合并及过期结果防护 | Encode、Predict、RunLatest |
+| app/Annotations/PointPromptModel.cs / SmartLabel.cs | SAM 2.1 与 SlimSAM 编码缓存、点提示、悬停请求和过期防护 | Encode、Predict、RunLatest |
 | app/Controls/CopyableText.cs | 支持文本选择和复制的只读信息控件 | OnPreviewMouseLeftButtonUp |
 | app/HalconRuntime.cs | 为转换子进程定位运行库和许可证目录 | Configure、FailureMessage |
 | app/WorkerClient.cs | 进程启动、UTF-8 双管道、退出码 | RunAsync |
@@ -76,6 +76,10 @@ WPF 预览从临时 PNG 以 OnLoad 方式读取并 Freeze，完成后删除临�
 
 导出使用已采纳的当前图像快照，其余图像按对应文件读回。输出先写入目标位置的独立暂存目录，标注和配图全部写入后再移动成结果目录。COCO、VOC、LabelMe 和 DOTA 使用原图像素坐标，YOLO 文本使用归一化坐标。
 
-预标注按 SlimSAM 的 RGB 均值和标准差归一化，输入为 1×3×1024×1024 的 float32 张量，图像左上对齐。悬停点从原图像素转换为缩放后坐标。解码器给出候选掩码与 IoU 评分，SmartLabel 只传递包含提示点的候选。VisionWorker 的 maskShape 在去除填充后保留提示点所在的连通域，转为 Det、Seg 或 Obb 轮廓并返回原图像素坐标。掩码以临时 float32 小端文件传给 worker，完成后删除。鼠标移动或切图会使旧请求失效，用户点击采纳时才把候选加入对应图像的历史。
+点提示将 RGB 按模型配置归一化为 1×3×1024×1024 float32。SAM 2.1 缩放为方形并缓存三组图像特征，SlimSAM 等比缩放并在右侧与底部补零。悬停点按实际输入宽高映射到模型坐标。解码器的多组掩码按 IoU 和包含该点的连通域筛选。分数相近时优先较小实例。
+
+小目标细化在最多 256×256 原图像素内先验证两档颜色容差的连通域是否紧凑、闭合且稳定。条件合适时直接用源像素生成轮廓，否则对子图编码并推理。局部编码只在图像或有效窗口变更时更新。VisionWorker 的 `maskShape` 接收临时 RGB 字节或 float32 小端掩码，生成 Det、Seg 或 Obb 几何。Seg 近似使用原图像素作为误差单位。SmartLabel 将子图坐标平移回原图并验证几何，在鼠标移动、切图或换模型时丢弃过期结果。采纳后才把候选写入编辑历史。
+
+小目标轮廓偏移在二值区域上按原图像素计算欧氏距离。工作区允许向提示窗口外扩展，最远到原图边界。内缩导致区域消失时，worker 返回 `OFFSET_EMPTY`，编辑器提示调小半径。
 
 训练模型在持久 Python 子进程中复用推理上下文。标准输入按行传递图像路径和置信度，标准输出返回 JSON 像素坐标、类别和评分。WPF 核对图像尺寸，验证候选几何，并在切图后丢弃过期结果。标准错误保留最近的诊断用于报告推理失败。候选被采纳后进入标注编辑历史。

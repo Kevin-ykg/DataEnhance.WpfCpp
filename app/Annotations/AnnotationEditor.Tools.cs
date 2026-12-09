@@ -1,5 +1,8 @@
+using System.IO;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Media;
 using Microsoft.Win32;
 
@@ -30,6 +33,12 @@ public partial class AnnotationEditor
         SmartTool.Background = ColorFor(AnnotationTool.Smart);
         PredictTool.Background = ColorFor(AnnotationTool.Model);
         LoadModel.ToolTip = _trainedModel?.Path ?? _smart.Model?.Folder ?? "加载训练模型或点提示模型";
+        SmartOptions.Visibility = _tool == AnnotationTool.Smart ? Visibility.Visible : Visibility.Collapsed;
+        SmartModelName.Text = _smart.Model?.Name ?? "";
+        SmartModelName.ToolTip = _smart.Model?.Folder;
+        foreach (var entry in PointPromptModels.Items.OfType<MenuItem>())
+            if (entry.Tag is string name)
+                entry.IsEnabled = PointPromptModel.ModelAvailable(Path.Combine(PointPromptModel.ModelsRoot, name));
         UpdatePredictionActions();
     }
 
@@ -100,33 +109,37 @@ public partial class AnnotationEditor
             SetTool(AnnotationTool.Smart);
             return;
         }
-        if (SlimSamModel.ModelAvailable(SlimSamModel.BundledFolder))
-            await PrepareModel(SlimSamModel.BundledFolder);
+        string? bundled = PointPromptModel.BundledNames.Select(name => Path.Combine(PointPromptModel.ModelsRoot, name))
+            .FirstOrDefault(PointPromptModel.ModelAvailable);
+        if (bundled != null)
+            await PrepareModel(bundled);
         else
             await BrowseModel();
     }
 
     private async Task BrowseModel()
     {
-        var dialog = new OpenFolderDialog { Title = "选择 SlimSAM ONNX 模型目录" };
+        var dialog = new OpenFolderDialog { Title = "选择点提示模型目录（SAM 2.1 或 SlimSAM ONNX）" };
         string? last = _smart.Model?.Folder;
         if (last != null)
             dialog.InitialDirectory = last;
-        else if (SlimSamModel.ModelAvailable(SlimSamModel.BundledFolder))
-            dialog.InitialDirectory = SlimSamModel.BundledFolder;
+        else if (Directory.Exists(PointPromptModel.ModelsRoot))
+            dialog.InitialDirectory = PointPromptModel.ModelsRoot;
         if (dialog.ShowDialog(Window.GetWindow(this)) == true)
             await PrepareModel(dialog.FolderName);
     }
 
     private async Task PrepareModel(string folder)
     {
+        if (_loadingModel)
+            return;
         _loadingModel = true;
         _smart.Reset();
         UpdateButtons();
         ShowNote("正在加载本地 ONNX 模型…");
         try
         {
-            var model = await Task.Run(() => new SlimSamModel(folder));
+            var model = await Task.Run(() => new PointPromptModel(folder));
             if (_closed)
             {
                 model.Dispose();
@@ -134,7 +147,7 @@ public partial class AnnotationEditor
             }
             _smart.SetModel(model);
             SetTool(AnnotationTool.Smart);
-            ShowNote(CanEdit ? "模型已加载。悬停显示候选轮廓，单击采纳为当前类别。" : "模型已加载。打开图像即可使用智能标注。");
+            ShowNote(CanEdit ? $"已加载 {model.Name}。悬停预览，单击采纳。" : $"已加载 {model.Name}。打开图像即可使用智能标注。");
         }
         catch (Exception ex)
         {
@@ -153,8 +166,23 @@ public partial class AnnotationEditor
             CursorValue.Text = point.HasValue ? $"{point.Value.X:F0}, {point.Value.Y:F0} px" : "";
         if (_tool != AnnotationTool.Smart || _loadingModel || !CanEdit)
             return;
+        bool smallTarget = SmallTarget.IsChecked == true;
         if (point is Point position && _image?.Photo != null)
-            _smart.Aim(_image.Photo, _dataset!.Options.Task, position);
+        {
+            int offset = 0;
+            if (smallTarget && ContourOffsetMode.SelectedIndex > 0)
+            {
+                if (!int.TryParse(ContourOffsetPixels.Text, NumberStyles.None, CultureInfo.InvariantCulture, out offset))
+                {
+                    _smart.Reset();
+                    ShowNote("请输入非负的整数像素数。", true);
+                    return;
+                }
+                if (ContourOffsetMode.SelectedIndex == 2)
+                    offset = -offset;
+            }
+            _smart.Aim(_image.Photo, _dataset!.Options.Task, position, smallTarget, offset);
+        }
         else if (_smart.Reset())
             ShowModeHint();
     }
@@ -170,8 +198,8 @@ public partial class AnnotationEditor
         }
         else
         {
-            OnPointer(point);
             ShowNote("在目标上悬停，候选轮廓出现后单击采纳。");
+            OnPointer(point);
         }
     }
 
@@ -202,6 +230,25 @@ public partial class AnnotationEditor
 
     private async void SmartTool_Click(object sender, RoutedEventArgs e) => await ActivateSmartLabel();
     private async void LoadModel_Click(object sender, RoutedEventArgs e) => await BrowseModel();
+    private async void SelectPointPromptModel_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is MenuItem { Tag: string name })
+            await PrepareModel(Path.Combine(PointPromptModel.ModelsRoot, name));
+    }
+
+    private void SmallTarget_Click(object sender, RoutedEventArgs e)
+    {
+        _smart.Reset();
+        ShowNote(SmallTarget.IsChecked == true
+            ? "小目标细化已启用。将鼠标停在目标内部，看到轮廓后单击采纳。"
+            : "已切回整图点提示。");
+    }
+
+    private void ContourOffset_Changed(object sender, RoutedEventArgs e)
+    {
+        if (IsLoaded && _tool == AnnotationTool.Smart && SmallTarget.IsChecked == true)
+            _smart.Reset();
+    }
     private void PanTool_Click(object sender, RoutedEventArgs e) => SetTool(AnnotationTool.Pan);
     private void ActualSize_Click(object sender, RoutedEventArgs e) => Surface.ZoomActualSize();
     private void CopyShape_Click(object sender, RoutedEventArgs e) => CopySelected();

@@ -283,36 +283,150 @@ static int preview(const Args &a, const cv::Mat &image, const Labels &labels)
     return 1;
 }
 
-// 从提示点所在的连通域生成原图像素坐标。缩放尺寸是模型输入中去除填充后的宽高。
+// 两档颜色容差都能围出紧凑、闭合的点所在区域时，才用原始像素细化小目标边缘。
+static cv::Mat detailComponent(const Args &a, cv::Size size, cv::Point seed)
+{
+    fs::path path = get(a, L"detailRgb");
+    if (path.empty())
+        return {};
+    if (size.width > 256 || size.height > 256)
+        throw std::runtime_error("Invalid detail image size");
+    cv::Mat rgb(size, CV_8UC3);
+    auto bytes = rgb.total() * rgb.elemSize();
+    if (fs::file_size(path) != bytes ||
+        !std::ifstream(path, std::ios::binary).read(reinterpret_cast<char *>(rgb.data), static_cast<std::streamsize>(bytes)))
+        throw std::runtime_error("Invalid detail RGB data");
+    cv::Vec3b base = rgb.at<cv::Vec3b>(seed);
+    auto select = [&](int tolerance) {
+        cv::Mat mask;
+        cv::Scalar lower(base[0] - tolerance, base[1] - tolerance, base[2] - tolerance);
+        cv::Scalar upper(base[0] + tolerance, base[1] + tolerance, base[2] + tolerance);
+        cv::inRange(rgb, lower, upper, mask);
+        cv::floodFill(mask, seed, 127, nullptr, 0, 0, 4);
+        cv::compare(mask, 127, mask, cv::CMP_EQ);
+        return mask;
+    };
+    auto tight = select(12), loose = select(28);
+    int tightArea = cv::countNonZero(tight), looseArea = cv::countNonZero(loose);
+    auto bounds = cv::boundingRect(loose);
+    bool closed = bounds.x > 0 && bounds.y > 0 && bounds.br().x < size.width && bounds.br().y < size.height;
+    if (!closed || tightArea < 6 || tightArea < .80 * looseArea || looseArea > size.area() * .25)
+        return {};
+    return loose;
+}
+
+// 在原图像素网格计算欧氏距离。外扩的工作区按原图边界裁剪，可以越过提示裁剪窗口。
+static cv::Mat offsetMask(const cv::Mat &component, cv::Point &origin, cv::Size image, cv::Point seed, int offset)
+{
+    const auto bounds = cv::boundingRect(component);
+    if (bounds.empty())
+        return {};
+    const auto global = origin + bounds.tl();
+    const bool expand = offset > 0;
+    const int left = expand ? std::min(offset, global.x) : 1;
+    const int top = expand ? std::min(offset, global.y) : 1;
+    const int right = expand ? std::min(offset, image.width - global.x - bounds.width) : 1;
+    const int bottom = expand ? std::min(offset, image.height - global.y - bounds.height) : 1;
+    cv::Mat work, distance, adjusted;
+    cv::copyMakeBorder(component(bounds), work, top, bottom, left, right,
+                       cv::BORDER_CONSTANT | cv::BORDER_ISOLATED, cv::Scalar(0));
+    if (expand)
+        cv::bitwise_not(work, work);
+    cv::distanceTransform(work, distance, cv::DIST_L2, cv::DIST_MASK_PRECISE);
+    cv::compare(distance, std::abs(offset), adjusted, expand ? cv::CMP_LE : cv::CMP_GT);
+    origin = global - cv::Point(left, top);
+    if (expand)
+        return adjusted;
+
+    // 内缩可能切断窄连接。优先保留原点所在部分，原点消失时保留面积最大的部分。
+    cv::Mat labels, stats, centroids;
+    int count = cv::connectedComponentsWithStats(adjusted, labels, stats, centroids, 8);
+    if (count <= 1)
+        return {};
+    const auto point = seed - bounds.tl() + cv::Point(left, top);
+    int selected = cv::Rect({}, adjusted.size()).contains(point) ? labels.at<int>(point) : 0;
+    if (selected == 0)
+    {
+        selected = 1;
+        for (int i = 2; i < count; ++i)
+            if (stats.at<int>(i, cv::CC_STAT_AREA) > stats.at<int>(selected, cv::CC_STAT_AREA))
+                selected = i;
+    }
+    cv::compare(labels, selected, adjusted, cv::CMP_EQ);
+    return adjusted;
+}
+
+// 从提示点所在的连通域生成局部图像像素坐标。调用端将局部坐标平移回原图。
 static int maskShape(const Args &a, Task t)
 {
-    constexpr int inputSize = 1024;
-    int maskWidth = integer(a, L"maskWidth", 256, 1, inputSize);
-    int maskHeight = integer(a, L"maskHeight", 256, 1, inputSize);
-    int scaledWidth = integer(a, L"scaledWidth", 1, 1, inputSize);
-    int scaledHeight = integer(a, L"scaledHeight", 1, 1, inputSize);
     int width = integer(a, L"width", 1, 1, INT_MAX);
     int height = integer(a, L"height", 1, 1, INT_MAX);
-    int x = std::min(scaledWidth - 1, int(number(a, L"seedX", 0, 0, scaledWidth)));
-    int y = std::min(scaledHeight - 1, int(number(a, L"seedY", 0, 0, scaledHeight)));
-    fs::path path = get(a, L"mask");
-    cv::Mat logits(maskHeight, maskWidth, CV_32FC1);
-    auto bytes = logits.total() * logits.elemSize();
-    if (fs::file_size(path) != bytes ||
-        !std::ifstream(path, std::ios::binary).read(reinterpret_cast<char *>(logits.data),
-                                                 static_cast<std::streamsize>(bytes)) ||
-        !cv::checkRange(logits))
-        throw std::runtime_error("Invalid float32 mask");
+    int offset = integer(a, L"contourOffset", 0, -INT_MAX, INT_MAX);
+    bool sourcePixels = !get(a, L"detailRgb").empty();
+    cv::Point seed;
+    if (sourcePixels || offset != 0)
+        seed = {integer(a, L"sourceSeedX", 0, 0, width - 1), integer(a, L"sourceSeedY", 0, 0, height - 1)};
+    cv::Mat component;
+    if (sourcePixels)
+    {
+        component = detailComponent(a, {width, height}, seed);
+        if (component.empty())
+            return 0;
+    }
+    else
+    {
+        constexpr int inputSize = 1024;
+        int maskWidth = integer(a, L"maskWidth", 256, 1, inputSize);
+        int maskHeight = integer(a, L"maskHeight", 256, 1, inputSize);
+        int scaledWidth = integer(a, L"scaledWidth", 1, 1, inputSize);
+        int scaledHeight = integer(a, L"scaledHeight", 1, 1, inputSize);
+        int x = std::min(scaledWidth - 1, int(number(a, L"seedX", 0, 0, scaledWidth)));
+        int y = std::min(scaledHeight - 1, int(number(a, L"seedY", 0, 0, scaledHeight)));
+        fs::path path = get(a, L"mask");
+        cv::Mat logits(maskHeight, maskWidth, CV_32FC1);
+        auto bytes = logits.total() * logits.elemSize();
+        if (fs::file_size(path) != bytes ||
+            !std::ifstream(path, std::ios::binary).read(reinterpret_cast<char *>(logits.data),
+                                                      static_cast<std::streamsize>(bytes)) ||
+            !cv::checkRange(logits))
+            throw std::runtime_error("Invalid float32 mask");
 
-    cv::Mat upsampled, component;
-    cv::resize(logits, upsampled, {inputSize, inputSize}, 0, 0, cv::INTER_LINEAR);
-    cv::compare(upsampled(cv::Rect(0, 0, scaledWidth, scaledHeight)), 0, component, cv::CMP_GT);
-    if (!component.at<unsigned char>(y, x))
-        return 0;
-    cv::floodFill(component, {x, y}, 127, nullptr, 0, 0, 8);
-    cv::compare(component, 127, component, cv::CMP_EQ);
+        cv::Mat upsampled;
+        cv::resize(logits, upsampled, {inputSize, inputSize}, 0, 0, cv::INTER_LINEAR);
+        cv::compare(upsampled(cv::Rect(0, 0, scaledWidth, scaledHeight)), 0, component, cv::CMP_GT);
+        if (!component.at<unsigned char>(y, x))
+            return 0;
+        cv::floodFill(component, {x, y}, 127, nullptr, 0, 0, 8);
+        cv::compare(component, 127, component, cv::CMP_EQ);
+        if (flag(a, L"smallTarget") && cv::countNonZero(component) > component.total() * .55)
+            return 0;
+    }
 
-    float sx = float(width) / scaledWidth, sy = float(height) / scaledHeight;
+    cv::Point regionOrigin, outlineOrigin;
+    cv::Size image(width, height), outlineSize(width, height);
+    if (offset != 0)
+    {
+        image = {integer(a, L"imageWidth", width, width, INT_MAX),
+                 integer(a, L"imageHeight", height, height, INT_MAX)};
+        regionOrigin = {integer(a, L"regionX", 0, 0, image.width - width),
+                        integer(a, L"regionY", 0, 0, image.height - height)};
+        outlineOrigin = regionOrigin;
+        if (!sourcePixels)
+            cv::resize(component, component, {width, height}, 0, 0, cv::INTER_NEAREST_EXACT);
+        component = offsetMask(component, outlineOrigin, image, seed, offset);
+        if (component.empty())
+        {
+            if (offset < 0)
+                line("OFFSET_EMPTY");
+            return 0;
+        }
+        outlineSize = component.size();
+    }
+    // 在较小的原图像素掩码上用 4× 网格跟踪边界，减少窄线轮廓的半像素收缩。
+    if ((sourcePixels || offset != 0) && t != Task::Det && component.total() <= 512 * 512)
+        cv::resize(component, component, {4 * component.cols, 4 * component.rows}, 0, 0, cv::INTER_NEAREST);
+
+    float sx = float(outlineSize.width) / component.cols, sy = float(outlineSize.height) / component.rows;
     Poly shape;
     if (t == Task::Det)
     {
@@ -326,22 +440,30 @@ static int maskShape(const Args &a, Task t)
         if (contours.empty())
             return 0;
         const auto &outline = contours.front();
-        std::vector<cv::Point> simplified;
-        if (t == Task::Seg)
-            cv::approxPolyDP(outline, simplified, std::clamp(cv::arcLength(outline, true) * .002, .8, 3.), true);
-        const auto &selected = t == Task::Seg ? simplified : outline;
-        for (const auto &p : selected)
+        for (const auto &p : outline)
             shape.emplace_back((p.x + .5f) * sx, (p.y + .5f) * sy);
+        if (t == Task::Seg)
+        {
+            // 用原图像素控制近似误差，避免缩放比例变化放大细小轮廓的损失。
+            Poly simplified;
+            cv::approxPolyDP(shape, simplified, std::clamp(cv::arcLength(shape, true) * .001, .25, 1.25), true);
+            if (simplified.size() >= 3)
+                shape = std::move(simplified);
+        }
         if (shape.size() < 3)
             return 0;
-        if (t == Task::Obb)
-        {
-            auto fitted = clipped({{0, shape}}, t, {0, 0, float(width), float(height)}, 0);
-            if (fitted.empty())
-                return 0;
-            shape = std::move(fitted.front().points);
-        }
     }
+    for (auto &p : shape)
+        p += cv::Point2f(outlineOrigin);
+    if (t == Task::Obb)
+    {
+        auto fitted = clipped({{0, shape}}, t, {0, 0, float(image.width), float(image.height)}, 0);
+        if (fitted.empty())
+            return 0;
+        shape = std::move(fitted.front().points);
+    }
+    for (auto &p : shape)
+        p -= cv::Point2f(regionOrigin);
     std::ostringstream row;
     row.imbue(std::locale::classic());
     row << "SHAPE" << std::setprecision(9);

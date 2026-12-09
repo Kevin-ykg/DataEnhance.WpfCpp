@@ -29,7 +29,7 @@ Release 默认发布到 release/DataEnhance.exe；Debug 主程序在 artifacts/a
 - 旋转、透视、平移、翻转、亮度、对比度、高斯噪声、Cutout 八种增强。
 - 「图像标注」支持绘制和编辑矩形框、多边形与旋转框，直接读写 YOLO 标签。见[图像标注操作](docs/user-guide.md#图像标注)。
 - 勾选离开图像时自动保存，会为空图写入负样本标签。可按任务导出 YOLO、COCO、LabelMe、Pascal VOC 或 DOTA。见[标注导出](docs/user-guide.md#导出标注)。
-- 可加载训练好的 YOLO ONNX 或 TensorRT 引擎，预标注当前图像并采纳候选。SlimSAM 支持按鼠标位置预览目标轮廓。见[训练模型预标注](docs/user-guide.md#训练模型预标注)和[智能标注](docs/user-guide.md#智能标注)。
+- 可加载训练好的 YOLO ONNX 或 TensorRT 引擎，预标注当前图像并采纳候选。SAM 2.1 和 SlimSAM 支持悬停点提示，可开启小目标细化。见[训练模型预标注](docs/user-guide.md#训练模型预标注)和[智能标注](docs/user-guide.md#智能标注)。
 - HALCON 转换使用构建时匹配的运行库，可在转换页检查 DLL 与许可证。见[HALCON 运行环境](docs/user-guide.md#halcon-运行环境)。
 - 当前图像标注预览、键盘/按钮导航、单张预览和跳转。
 - 裁切 1～4 个处理进程（默认2），增强 1～16 个处理进程（默认8，实际不超过可用逻辑CPU数），保留逐文件容错、停止和输出冲突保护。
