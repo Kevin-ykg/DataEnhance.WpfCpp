@@ -10,11 +10,9 @@ public sealed partial class MainWindow
     private void UpdateWorkspaceLayout()
     {
         bool annotating = ReferenceEquals(_tabs.SelectedItem, _annotationTab);
-        _taskPanel.Visibility = annotating ? Visibility.Collapsed : Visibility.Visible;
-        _obb.Visibility = !annotating && TaskName == "Obb" ? Visibility.Visible : Visibility.Collapsed;
-        _processingPanel.Visibility = annotating ? Visibility.Collapsed : Visibility.Visible;
-        if (annotating)
-            _annotationEditor.SetTaskDefaults(_task.SelectedIndex, _angle.SelectedIndex == 1, _format.SelectedIndex == 1);
+        bool splitting = ReferenceEquals(_tabs.SelectedItem, _splitTab);
+        // 划分页有自己的进度区。切到划分页浏览时，正在运行的裁切或增强仍可从底栏停止。
+        _processingPanel.Visibility = !annotating && (!splitting || _busy) ? Visibility.Visible : Visibility.Collapsed;
     }
 
     // 布局值使用 WPF 逻辑像素。拖动结果随窗口高度重新限制，以保持操作区可见。

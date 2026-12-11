@@ -39,7 +39,10 @@ public sealed class AnnotationCanvas : FrameworkElement
     private Drag? _drag;
     private Point[]? _dragPreview;
     private Point[]? _proposal;
+    private bool _multiPrompt;
+    private SamPrompt[] _promptMarkers = [];
     private ModelCandidate[] _modelCandidates = [];
+    private int _selectedCandidate = -1;
 
     internal event Action<int>? ShapeSelected;
     internal event Action<int, Point[]>? GeometryChanged;
@@ -47,6 +50,7 @@ public sealed class AnnotationCanvas : FrameworkElement
     internal event Action<string>? Note;
     internal event Action<Point?>? PointerChanged;
     internal event Action<Point, double>? AcceptProposal;
+    internal event Action<Point, bool>? RefinePrompt;
     internal event Action<int>? AcceptModelCandidate;
     internal bool HasDraft => _draft.Count > 0 || _drag is { Kind: not DragKind.Pan };
 
@@ -102,9 +106,31 @@ public sealed class AnnotationCanvas : FrameworkElement
         InvalidateVisual();
     }
 
-    internal void SetModelCandidates(ModelCandidate[] candidates)
+    internal void SetPromptMode(bool enabled) => _multiPrompt = enabled;
+
+    internal void SetPromptMarkers(SamPrompt[] prompts)
+    {
+        _promptMarkers = prompts;
+        InvalidateVisual();
+    }
+
+    internal void PromptAt(Point view, bool foreground)
+    {
+        if (_editable && _photo != null && _tool == AnnotationTool.Smart && _multiPrompt && PhotoRect.Contains(view))
+            RefinePrompt?.Invoke(Clamp(ToPixel(view)), foreground);
+    }
+
+    internal void SetModelCandidates(ModelCandidate[] candidates, int selected = -1, bool center = false)
     {
         _modelCandidates = candidates;
+        _selectedCandidate = selected;
+        if (center && !_fit && selected >= 0 && selected < candidates.Length)
+        {
+            var vertices = candidates[selected].Vertices;
+            Point target = ToView(new Point(vertices.Average(p => p.X), vertices.Average(p => p.Y)));
+            if (!new Rect(RenderSize).Contains(target))
+                _origin += new Point(RenderSize.Width / 2, RenderSize.Height / 2) - target;
+        }
         InvalidateVisual();
     }
 
@@ -180,6 +206,12 @@ public sealed class AnnotationCanvas : FrameworkElement
             Focus();
             PointerChanged?.Invoke(null);
             StartDrag(new(DragKind.Pan, _pointer, e.ChangedButton));
+        }
+        else if (_editable && _tool == AnnotationTool.Smart && _multiPrompt &&
+                 e.ChangedButton is MouseButton.Left or MouseButton.Right)
+        {
+            Focus();
+            PromptAt(_pointer, e.ChangedButton == MouseButton.Left);
         }
         else if (_editable && _tool == AnnotationTool.Draw && _task == AnnotationTask.Seg && e.ChangedButton == MouseButton.Right)
         {
@@ -492,17 +524,31 @@ public sealed class AnnotationCanvas : FrameworkElement
         DrawDraft(context);
         if (_proposal != null)
             DrawOutline(context, _proposal, ClassBrush(_classId), 2.5, true, dashed: true);
+        if (_tool == AnnotationTool.Smart && _multiPrompt)
+            DrawPromptMarkers(context);
         if (_tool == AnnotationTool.Model)
         {
             // 低分候选先绘制，高分候选覆盖在上方。
             for (int i = _modelCandidates.Length - 1; i >= 0; i--)
             {
+                if (i == _selectedCandidate)
+                    continue;
                 var candidate = _modelCandidates[i];
                 var brush = ClassBrush(candidate.ClassId);
                 DrawOutline(context, candidate.Vertices, brush, 2.25, true, dashed: true);
                 if (_showLabels)
                     DrawCaption(context, candidate.Vertices, brush,
                         $"{candidate.Name ?? candidate.ClassId.ToString(CultureInfo.InvariantCulture)} · {candidate.Score:P0}", 1);
+            }
+            if (_selectedCandidate >= 0 && _selectedCandidate < _modelCandidates.Length)
+            {
+                var candidate = _modelCandidates[_selectedCandidate];
+                var brush = ClassBrush(candidate.ClassId);
+                DrawOutline(context, candidate.Vertices, Brushes.White, 5, true);
+                DrawOutline(context, candidate.Vertices, brush, 3, true, dashed: true);
+                if (_showLabels)
+                    DrawCaption(context, candidate.Vertices, brush,
+                        $"{candidate.Name ?? candidate.ClassId.ToString(CultureInfo.InvariantCulture)} · {candidate.Score:P0}", 1.5);
             }
         }
         if (_crosshair && _hovering)
@@ -514,6 +560,23 @@ public sealed class AnnotationCanvas : FrameworkElement
         context.Pop();
         if (_showShapes && _selected >= 0 && _tool == AnnotationTool.Select)
             DrawHandles(context, _selected);
+    }
+
+    private static readonly Brush ForegroundMarker = BrushFrom(0x4A, 0xEF, 0xA1);
+    private static readonly Brush BackgroundMarker = BrushFrom(0xFF, 0x8D, 0x94);
+
+    private void DrawPromptMarkers(DrawingContext context)
+    {
+        var edge = new Pen(Brushes.White, 1.3);
+        var glyph = new Pen(Brushes.Black, 1.45);
+        foreach (var prompt in _promptMarkers)
+        {
+            Point marker = ToView(prompt.Pixel);
+            context.DrawEllipse(prompt.Foreground ? ForegroundMarker : BackgroundMarker, edge, marker, 5.5, 5.5);
+            context.DrawLine(glyph, marker - new Vector(2.6, 0), marker + new Vector(2.6, 0));
+            if (prompt.Foreground)
+                context.DrawLine(glyph, marker - new Vector(0, 2.6), marker + new Vector(0, 2.6));
+        }
     }
 
     private void DrawShape(DrawingContext context, int index)

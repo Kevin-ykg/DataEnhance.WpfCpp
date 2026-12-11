@@ -1,0 +1,52 @@
+﻿<UserControl x:Class="DataEnhance.Annotations.SplitTrainingDataset" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:c="clr-namespace:DataEnhance.Controls">
+    <DockPanel>
+        <Border DockPanel.Dock="Bottom" Style="{DynamicResource WorkspaceFooter}">
+            <StackPanel>
+                <WrapPanel HorizontalAlignment="Right">
+                    <Button x:Name="CancelSplit" Content="停止划分" Click="Cancel_Click" IsEnabled="False" Style="{DynamicResource WorkspaceSecondary}" />
+                    <Button x:Name="ExportSplit" Content="划分并导出" Click="Export_Click" Style="{DynamicResource WorkspaceAction}" />
+                </WrapPanel>
+                <c:CopyableText x:Name="Status" TextWrapping="Wrap" Margin="4,2,4,4" />
+                <ProgressBar x:Name="SplitProgress" Visibility="Collapsed" Height="5" Margin="4,0" />
+            </StackPanel>
+        </Border>
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel x:Name="Form">
+                <GroupBox Header="图像与标签来源" Style="{DynamicResource WorkspaceGroup}">
+                    <StackPanel>
+                        <WrapPanel Margin="0,0,0,5">
+                            <Button Content="添加来源…" Click="AddSource_Click" />
+                            <Button x:Name="UseCurrent" Content="带入当前标注数据" Click="UseCurrent_Click" Style="{DynamicResource WorkspaceSecondary}" />
+                            <Button x:Name="RemoveSource" Content="移除来源" Click="RemoveSource_Click" Style="{DynamicResource WorkspaceSecondary}" />
+                        </WrapPanel>
+                        <ListBox x:Name="SourceList" Height="136" AutomationProperties.Name="划分来源" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                            <ListBox.ItemContainerStyle>
+                                <Style TargetType="ListBoxItem">
+                                    <Setter Property="AutomationProperties.Name" Value="{Binding Caption}" />
+                                </Style>
+                            </ListBox.ItemContainerStyle>
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding Caption}" ToolTip="{Binding Details}" TextTrimming="CharacterEllipsis" />
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                        <TextBlock Margin="2,5,0,9" TextWrapping="Wrap" Foreground="#536777" Text="可加入原图、裁片和增强图。同一次划分须使用同一种任务类型。导出使用已保存的标签，空 TXT 保留为负样本。" />
+                    </StackPanel>
+                </GroupBox>
+                <GroupBox Header="划分设置" Style="{DynamicResource WorkspaceGroup}">
+                    <StackPanel>
+                        <c:PathField x:Name="Destination" Title="输出位置" Kind="dir" Placeholder="在所选目录下生成一个独立的数据集" />
+                        <WrapPanel Margin="0,8,0,0">
+                            <TextBlock Text="训练集比例（按原图组）" VerticalAlignment="Center" Margin="4,0,5,0" />
+                            <TextBox x:Name="TrainPercent" Text="80" Width="66" AutomationProperties.Name="训练集比例" />
+                            <TextBlock Text="%" VerticalAlignment="Center" />
+                            <TextBlock Text="随机种子" Margin="18,0,5,0" VerticalAlignment="Center" />
+                            <TextBox x:Name="Seed" Text="42" Width="94" AutomationProperties.Name="随机种子" />
+                        </WrapPanel>
+                    </StackPanel>
+                </GroupBox>
+            </StackPanel>
+        </ScrollViewer>
+    </DockPanel>
+</UserControl>

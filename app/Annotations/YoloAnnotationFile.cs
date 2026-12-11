@@ -5,9 +5,11 @@ using System.Windows;
 
 namespace DataEnhance.Annotations;
 
+internal sealed class DegenerateAnnotationException(string message) : FormatException(message);
+
 internal sealed record YoloAnnotationFile(AnnotationFileSnapshot Snapshot, AnnotationShape[] Shapes)
 {
-    internal static YoloAnnotationFile Read(string path, Size image, AnnotationOptions options)
+    internal static YoloAnnotationFile Read(string path, Size image, AnnotationOptions options, CancellationToken cancellation = default)
     {
         var snapshot = AnnotationFileSnapshot.Read(path);
         using var reader = new StringReader(snapshot.Text ?? "");
@@ -15,6 +17,7 @@ internal sealed record YoloAnnotationFile(AnnotationFileSnapshot Snapshot, Annot
         int lineNumber = 0;
         while (reader.ReadLine() is string line)
         {
+            cancellation.ThrowIfCancellationRequested();
             lineNumber++;
             var fields = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
             if (fields.Length == 0)
@@ -31,7 +34,7 @@ internal sealed record YoloAnnotationFile(AnnotationFileSnapshot Snapshot, Annot
         return new(snapshot, shapes.ToArray());
     }
 
-    private static AnnotationShape Parse(string[] fields, Size image, AnnotationOptions options)
+    internal static AnnotationShape Parse(string[] fields, Size image, AnnotationOptions options)
     {
         // 与现有原生解析器一致，接受值为非负整数的类别 ID（也包括 0.0）。
         if (!double.TryParse(fields[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double id) ||
@@ -62,7 +65,7 @@ internal sealed record YoloAnnotationFile(AnnotationFileSnapshot Snapshot, Annot
             Point center = At(0);
             Vector size = (Vector)At(2);
             if (size.X <= 0 || size.Y <= 0)
-                throw new FormatException("框的宽高必须大于零。");
+                throw new DegenerateAnnotationException("框的宽高必须大于零。");
             points = angles
                 ? AnnotationGeometry.RotatedBox(center, size.X, size.Y,
                                                 numbers[4] * (options.Degrees ? Math.PI / 180 : 1))
@@ -81,7 +84,7 @@ internal sealed record YoloAnnotationFile(AnnotationFileSnapshot Snapshot, Annot
 
         if (!AnnotationGeometry.HasArea(points) ||
             (options.Task == AnnotationTask.Obb && !AnnotationGeometry.IsConvexQuad(points)))
-            throw new FormatException("轮廓退化或旋转框的顶点无效。");
+            throw new DegenerateAnnotationException("轮廓退化或旋转框的顶点无效。");
         return new((int)id, points, angles, string.Join(" ", fields, 1, count));
     }
 

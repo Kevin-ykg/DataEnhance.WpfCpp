@@ -1,6 +1,5 @@
 using System.IO;
 using System.Windows;
-using System.Windows.Media.Imaging;
 
 namespace DataEnhance;
 
@@ -147,44 +146,20 @@ public sealed partial class MainWindow
     /// <summary>独立 worker 只渲染当前图像。OnLoad 将像素读入内存，使 finally 可以删除临时 PNG。</summary>
     private async Task ShowPreviewCore()
     {
-        string temp = Path.Combine(Path.GetTempPath(), "DataEnhance_" + Guid.NewGuid() + ".png");
         _image.Source = null;
         var file = _previewFiles[_previewIndex];
         try
         {
             var a = Collect(_pages["preview"]);
-            a["op"] = "preview";
-            a["image"] = file;
-            a["label"] = Path.Combine(a["labels"], Path.GetFileNameWithoutExtension(file) + ".txt");
-            bool ambiguous = await Task.Run(() => CheckAnnotationType(a["label"], a["task"]));
-            a["preview"] = temp;
-            a["missingEmpty"] = "1";
-            int count = 0;
-            var currentIds = new HashSet<int>();
+            string label = Path.Combine(a["labels"], Path.GetFileNameWithoutExtension(file) + ".txt");
+            bool ambiguous = await Task.Run(() => CheckAnnotationType(label, a["task"]));
             _previewInfo.Text = $"{_previewIndex+1}/{_previewFiles.Count}  {Path.GetFileName(file)}  加载中...";
-            int exit = await WorkerClient.RunAsync("VisionWorker.exe", a,
-                                                   line =>
-                                                   {
-                                                       if (line.StartsWith("OBJECTS "))
-                                                           int.TryParse(line[8..], out count);
-                                                       else if (line.StartsWith("CLASS_ID ") &&
-                                                                int.TryParse(line[9..], out int id))
-                                                           currentIds.Add(id);
-                                                       else
-                                                           Append("[预览] " + line);
-                                                   });
-            if (exit != 0)
-                throw new IOException("预览失败；见日志");
-            var image = new BitmapImage();
-            image.BeginInit();
-            image.CacheOption = BitmapCacheOption.OnLoad;
-            image.UriSource = new Uri(temp);
-            image.EndInit();
-            image.Freeze();
-            _image.Source = image;
-            ShowPreviewClasses(currentIds);
+            var result = await PreviewRenderer.Render(file, label, a["task"], a["degrees"] == "1",
+                line => Append("[预览] " + line));
+            _image.Source = result.Image;
+            ShowPreviewClasses(result.ClassIds);
             _previewInfo.Text =
-                $"{_previewIndex+1}/{_previewFiles.Count}  {Path.GetFileName(file)}  | 对象：{count} | {(File.Exists(a["label"])?"已找到标注":"未找到标签")}";
+                $"{_previewIndex+1}/{_previewFiles.Count}  {Path.GetFileName(file)}  | 对象：{result.Objects} | {(File.Exists(label)?"已找到标注":"未找到标签")}";
             if (ambiguous)
                 _previewInfo.Text += " | " + FourPointNotice;
         }
@@ -200,16 +175,6 @@ public sealed partial class MainWindow
             ShowPreviewClasses(Array.Empty<int>());
             _previewInfo.Text = $"{_previewIndex+1}/{_previewFiles.Count}  {Path.GetFileName(file)}  {ex.Message}";
             Append(ex.Message, true);
-        }
-        finally
-        {
-            try
-            {
-                File.Delete(temp);
-            }
-            catch
-            {
-            }
         }
     }
 

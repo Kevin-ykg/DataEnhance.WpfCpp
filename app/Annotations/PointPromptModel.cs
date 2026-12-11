@@ -7,6 +7,7 @@ using Microsoft.ML.OnnxRuntime.Tensors;
 
 namespace DataEnhance.Annotations;
 
+internal readonly record struct SamPrompt(Point Pixel, bool Foreground);
 internal sealed record PromptMask(float[] Logits, int Width, int Height, int ScaledWidth, int ScaledHeight,
                                  Point Seed, Int32Rect Region);
 
@@ -14,6 +15,8 @@ internal sealed record PromptMask(float[] Logits, int Width, int Height, int Sca
 internal sealed class PointPromptModel : IDisposable
 {
     internal const int InputSize = 1024;
+    // 限制单次解码和 worker 命令行的体积。固定点数模型还受自身输入尺寸约束。
+    private const int MaxPromptCount = 128;
     private const int DetailSize = 256;
     private const int ReuseInset = 48;
     private static readonly float[] Mean = [.485f, .456f, .406f];
@@ -32,20 +35,29 @@ internal sealed class PointPromptModel : IDisposable
     private bool _disposed;
 
     internal string Folder { get; }
+    internal int PromptCapacity { get; }
     internal string Name => Path.GetFileName(Path.TrimEndingDirectorySeparator(Folder));
     internal static string ModelsRoot => Path.Combine(AppContext.BaseDirectory, "Models");
     internal static readonly string[] BundledNames = ["SAM2.1-Tiny", "SAM2.1-Small", "SlimSAM"];
 
-    internal PointPromptModel(string folder)
+    internal PointPromptModel(string folder) : this(folder, null, default) { }
+
+    internal PointPromptModel(string folder, IProgress<string>? progress, CancellationToken cancellation)
     {
+        cancellation.ThrowIfCancellationRequested();
         Folder = folder;
         using var options = new SessionOptions { IntraOpNumThreads = Math.Clamp(Environment.ProcessorCount / 2, 1, 4) };
+        progress?.Report("加载点提示图像编码器");
         _encoder = new InferenceSession(ModelFile(folder, "vision_encoder"), options);
         try
         {
+            cancellation.ThrowIfCancellationRequested();
+            progress?.Report("加载点提示掩码解码器");
             _decoder = new InferenceSession(ModelFile(folder, "prompt_encoder_mask_decoder"), options);
             try
             {
+                cancellation.ThrowIfCancellationRequested();
+                progress?.Report("验证点提示模型接口");
                 Validate(_encoder.InputMetadata, "pixel_values", typeof(float), 4);
                 _sam2 = _encoder.OutputMetadata.ContainsKey("image_embeddings.0");
                 _featureNames = _sam2
@@ -60,6 +72,11 @@ internal sealed class PointPromptModel : IDisposable
                 _integerLabels = _decoder.InputMetadata.TryGetValue("input_labels", out var labels) &&
                                  labels.ElementType == typeof(long);
                 Validate(_decoder.InputMetadata, "input_labels", _integerLabels ? typeof(long) : typeof(int), 3);
+                int pointCount = _decoder.InputMetadata["input_points"].Dimensions[2];
+                int labelCount = _decoder.InputMetadata["input_labels"].Dimensions[2];
+                if (pointCount > 1 || labelCount > 1 || pointCount == 0 || labelCount == 0)
+                    throw new InvalidDataException("点提示模型须接受单点输入。多点修正需要可变点数输入。");
+                PromptCapacity = pointCount == 1 || labelCount == 1 ? 1 : MaxPromptCount;
                 if (_decoder.InputMetadata.ContainsKey("input_boxes"))
                 {
                     Validate(_decoder.InputMetadata, "input_boxes", typeof(float), 3);
@@ -68,6 +85,7 @@ internal sealed class PointPromptModel : IDisposable
                 }
                 Validate(_decoder.OutputMetadata, "iou_scores", typeof(float), 3);
                 Validate(_decoder.OutputMetadata, "pred_masks", typeof(float), 5);
+                cancellation.ThrowIfCancellationRequested();
             }
             catch
             {
@@ -103,22 +121,44 @@ internal sealed class PointPromptModel : IDisposable
             throw new InvalidDataException($"模型接口不匹配：{name}。请选择 SlimSAM 或 SAM 2.1 的兼容 ONNX 编码器和解码器。");
     }
 
-    internal PromptMask? Predict(BitmapSource photo, Point target, bool smallTarget)
+    internal PromptMask? Predict(BitmapSource photo, Point target, bool smallTarget) =>
+        PredictCore(photo, [new(target, true)], smallTarget, usePinnedRegion: false);
+
+    internal PromptMask? PredictPrompts(BitmapSource photo, SamPrompt[] prompts, bool smallTarget) =>
+        PredictCore(photo, prompts, smallTarget, usePinnedRegion: true);
+
+    private PromptMask? PredictCore(BitmapSource photo, SamPrompt[] prompts, bool smallTarget, bool usePinnedRegion)
     {
+        if (prompts.Length == 0 || !prompts[0].Foreground || prompts.Length > PromptCapacity)
+            throw new ArgumentException("点提示须以前景点开始，并符合模型支持的点数。", nameof(prompts));
         lock (_sessionLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            Point anchor = prompts[0].Pixel;
+            var region = smallTarget
+                ? usePinnedRegion ? PromptRegion(photo, prompts) : DetailRegion(photo, anchor)
+                : new Int32Rect(0, 0, photo.PixelWidth, photo.PixelHeight);
             if (_cachedPhoto == null || !_cachedPhoto.TryGetTarget(out var cached) || !ReferenceEquals(cached, photo) ||
-                _smallTarget != smallTarget || (smallTarget && !InCachedDetailRegion(photo, target)))
-                Encode(photo, smallTarget ? DetailRegion(photo, target) : new Int32Rect(0, 0, photo.PixelWidth, photo.PixelHeight),
-                    smallTarget);
+                _smallTarget != smallTarget ||
+                (smallTarget && (usePinnedRegion ? _region != region : !InCachedDetailRegion(photo, anchor))))
+                Encode(photo, region, smallTarget);
 
-            var seed = new Point(Math.Clamp((target.X - _region.X) * _width / _region.Width, 0, _width - .001),
-                                 Math.Clamp((target.Y - _region.Y) * _height / _region.Height, 0, _height - .001));
-            var points = new DenseTensor<float>(new float[] { (float)seed.X, (float)seed.Y }, [1, 1, 1, 2]);
+            var mapped = new Point[prompts.Length];
+            var coordinates = new float[prompts.Length * 2];
+            for (int i = 0; i < prompts.Length; i++)
+            {
+                Point pixel = prompts[i].Pixel;
+                mapped[i] = new(Math.Clamp((pixel.X - _region.X) * _width / _region.Width, 0, _width - .001),
+                                Math.Clamp((pixel.Y - _region.Y) * _height / _region.Height, 0, _height - .001));
+                coordinates[i * 2] = (float)mapped[i].X;
+                coordinates[i * 2 + 1] = (float)mapped[i].Y;
+            }
+            var points = new DenseTensor<float>(coordinates, [1, 1, prompts.Length, 2]);
             var labels = _integerLabels
-                ? NamedOnnxValue.CreateFromTensor("input_labels", new DenseTensor<long>(new long[] { 1 }, [1, 1, 1]))
-                : NamedOnnxValue.CreateFromTensor("input_labels", new DenseTensor<int>(new int[] { 1 }, [1, 1, 1]));
+                ? NamedOnnxValue.CreateFromTensor("input_labels",
+                    new DenseTensor<long>(prompts.Select(p => p.Foreground ? 1L : 0L).ToArray(), [1, 1, prompts.Length]))
+                : NamedOnnxValue.CreateFromTensor("input_labels",
+                    new DenseTensor<int>(prompts.Select(p => p.Foreground ? 1 : 0).ToArray(), [1, 1, prompts.Length]));
             var inputs = new List<NamedOnnxValue>([
                 NamedOnnxValue.CreateFromTensor("input_points", points),
                 labels,
@@ -136,15 +176,23 @@ internal sealed class PointPromptModel : IDisposable
             float[] allMasks = masks.ToArray();
             int area = width * height;
             // 与 OpenCV 的线性上采样对齐，在点击所在像素检查前景。
-            double x = (Math.Floor(seed.X) + .5) * width / InputSize - .5;
-            double y = (Math.Floor(seed.Y) + .5) * height / InputSize - .5;
+            Point[] pixels = mapped.Select(p => new Point((Math.Floor(p.X) + .5) * width / InputSize - .5,
+                                                         (Math.Floor(p.Y) + .5) * height / InputSize - .5)).ToArray();
             var candidates = new List<(int Index, float Score, int Foreground)>();
             for (int i = 0; i < scores.Length; i++)
             {
                 var logits = allMasks.AsSpan(i * area, area);
-                if (!float.IsFinite(scores[i]) || !(Sample(logits, x, y, width, height) > 0))
+                if (!float.IsFinite(scores[i]))
                     continue;
-                int foreground = SeedComponentArea(logits, width, height, x, y);
+                bool matches = true;
+                for (int j = 0; j < prompts.Length && matches; j++)
+                {
+                    double sample = Sample(logits, pixels[j].X, pixels[j].Y, width, height);
+                    matches = double.IsFinite(sample) && (sample > 0) == prompts[j].Foreground;
+                }
+                if (!matches)
+                    continue;
+                int foreground = SeedComponentArea(logits, width, height, pixels[0].X, pixels[0].Y);
                 candidates.Add((i, scores[i], foreground));
             }
             if (candidates.Count == 0)
@@ -154,7 +202,7 @@ internal sealed class PointPromptModel : IDisposable
             float gap = smallTarget ? .18f : .045f;
             var choice = candidates.Where(candidate => candidate.Score >= best - gap)
                 .OrderBy(candidate => candidate.Foreground).ThenByDescending(candidate => candidate.Score).First();
-            return new(allMasks.AsSpan(choice.Index * area, area).ToArray(), width, height, _width, _height, seed, _region);
+            return new(allMasks.AsSpan(choice.Index * area, area).ToArray(), width, height, _width, _height, mapped[0], _region);
         }
     }
 
@@ -207,6 +255,27 @@ internal sealed class PointPromptModel : IDisposable
         int width = Math.Min(DetailSize, photo.PixelWidth), height = Math.Min(DetailSize, photo.PixelHeight);
         return new(Math.Clamp((int)target.X - width / 2, 0, photo.PixelWidth - width),
             Math.Clamp((int)target.Y - height / 2, 0, photo.PixelHeight - height), width, height);
+    }
+
+    internal static Int32Rect PromptRegion(BitmapSource photo, SamPrompt[] prompts)
+    {
+        var region = DetailRegion(photo, prompts[0].Pixel);
+        int x0 = region.X, y0 = region.Y, x1 = x0 + region.Width, y1 = y0 + region.Height;
+        // 新点越出首个局部窗口时才扩展。原窗口内连续点击复用同一次图像编码。
+        foreach (var prompt in prompts)
+        {
+            int x = Math.Clamp((int)prompt.Pixel.X, 0, photo.PixelWidth - 1);
+            int y = Math.Clamp((int)prompt.Pixel.Y, 0, photo.PixelHeight - 1);
+            if (x < region.X)
+                x0 = Math.Min(x0, Math.Max(0, x - ReuseInset));
+            if (y < region.Y)
+                y0 = Math.Min(y0, Math.Max(0, y - ReuseInset));
+            if (x >= region.X + region.Width)
+                x1 = Math.Max(x1, (int)Math.Min(photo.PixelWidth, x + (long)ReuseInset + 1));
+            if (y >= region.Y + region.Height)
+                y1 = Math.Max(y1, (int)Math.Min(photo.PixelHeight, y + (long)ReuseInset + 1));
+        }
+        return new(x0, y0, x1 - x0, y1 - y0);
     }
 
     private bool InCachedDetailRegion(BitmapSource photo, Point point) =>

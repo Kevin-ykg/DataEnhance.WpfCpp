@@ -43,7 +43,7 @@ foreach($op in 'tile','augment'){
       }
     }
     $sw.Stop()
-    $n=(Get-ChildItem $oi -File).Count
+    $n=(Get-ChildItem $oi -File | Where-Object Extension -ne '.tsv').Count
     if($n-ne$Count -or (Get-ChildItem $ol -File).Count-ne$Count){throw "Output count mismatch: $mode $op"}
     $result=[pscustomobject]@{Operation=$op;Version=$mode;Images=$Count;Seconds=[Math]::Round($sw.Elapsed.TotalSeconds,3);Outputs=$n}
     $results+=$result;Write-Host ($result|ConvertTo-Json -Compress)
@@ -52,7 +52,7 @@ foreach($op in 'tile','augment'){
   foreach($label in Get-ChildItem "$run\${op}_old_labels" -File){
     if((Get-FileHash $label.FullName).Hash-ne(Get-FileHash "$run\${op}_new_labels\$($label.Name)").Hash){throw "Annotation differs: $($label.Name)"}
   }
-  foreach($image in Get-ChildItem "$run\${op}_old_images" -File|Select-Object -First 10){
+  foreach($image in Get-ChildItem "$run\${op}_old_images" -File | Where-Object Extension -ne '.tsv' | Select-Object -First 10){
     if((Get-FileHash $image.FullName).Hash-ne(Get-FileHash "$run\${op}_new_images\$($image.Name)").Hash){throw "Image differs: $($image.Name)"}
   }
 }

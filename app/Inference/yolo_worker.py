@@ -16,6 +16,8 @@ def reply(**result):
 
 
 def prepare(model_path, task):
+    """每个进程只创建一次预测器。C# 在收到就绪消息后才开始发图像请求。"""
+    reply(stage="导入推理依赖")
     import numpy as np
     import torch
     from ultralytics import YOLO
@@ -38,7 +40,9 @@ def prepare(model_path, task):
         "device": 0 if engine else "cpu", "rect": False, "retina_masks": True,
         "batch": 1, "imgsz": 640, "conf": 0.25, "verbose": False, "save": False,
     })
+    reply(stage="加载 TensorRT 引擎" if engine else "加载 YOLO ONNX")
     predictor.setup_model(str(model_path), verbose=False)
+    reply(stage="验证模型任务与张量接口")
     backend = getattr(predictor.model, "backend", predictor.model)
     metadata = getattr(backend, "metadata", {}) or {}
     actual_task = metadata.get("task")
@@ -88,6 +92,7 @@ def adapt_raw_heads(predictor, task, classes):
 
 
 def predict(predictor, image_path, task, known_names, confidence):
+    """以原图宽、高和像素顶点返回候选，供托管端核对当前图像版本后使用。"""
     import cv2
     import numpy as np
 
@@ -144,6 +149,7 @@ def main():
     with redirect_stdout(sys.stderr):
         predictor, runtime, known_names = prepare(model_path, task)
         reply(ok=True, runtime=runtime)
+        # 单图失败只返回该请求的错误，后续图像继续沿用已加载的模型和运行时。
         for request_line in sys.stdin:
             try:
                 request = json.loads(request_line)

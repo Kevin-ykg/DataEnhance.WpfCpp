@@ -11,9 +11,9 @@ public sealed partial class MainWindow
     // 在 UI 线程读取表单快照。数字按固定区域格式写入，确保 native worker 在不同区域设置下得到相同值。
     private Dictionary<string, string> Collect(Page p)
     {
-        var a = new Dictionary<string, string> { { "task", TaskName },
-                                                 { "degrees", _angle.SelectedIndex == 1 ? "1" : "0" },
-                                                 { "angleOutput", _format.SelectedIndex == 1 ? "1" : "0" } };
+        var a = new Dictionary<string, string> { { "task", p.TaskName },
+                                                 { "degrees", p.TaskSettings.Degrees ? "1" : "0" },
+                                                 { "angleOutput", p.TaskSettings.AngleOutput ? "1" : "0" } };
         foreach (var (k, b) in p.Fields)
         {
             string s = b.Text.Trim();
@@ -21,7 +21,7 @@ public sealed partial class MainWindow
             {
                 if (!double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double v) ||
                     !double.IsFinite(v) || v < rule.Min || v > rule.Max || (rule.Int && v != Math.Truncate(v)))
-                    throw new ArgumentException($"参数 {k} 必须在 {rule.Min}～{rule.Max} 范围内");
+                    throw new ArgumentException($"「{rule.Title}」须填写 {rule.Min}～{rule.Max} 范围内的{(rule.Int ? "整数" : "数值")}。");
                 s = v.ToString(CultureInfo.InvariantCulture);
             }
             a[k] = s;
@@ -84,8 +84,6 @@ public sealed partial class MainWindow
                     k => a[k] == "1" && double.Parse(a[k + "Rate"], CultureInfo.InvariantCulture) > 0))
                 throw new ArgumentException("至少开启一种概率大于零的增强。");
         }
-        Directory.CreateDirectory(a["outImages"]);
-        Directory.CreateDirectory(a["outLabels"]);
     }
     // 磁盘记录完整日志，界面只保留限长且限频刷新的尾部。日志写入失败时仍可处理图像。
     private void Append(string msg, bool force = false)
@@ -129,53 +127,59 @@ public sealed partial class MainWindow
         _activePage = busy ? page : null;
         UpdateInteractionState();
     }
-    // 批处理协程在 Dispatcher 上合并结果。耗时的图像计算在独立进程执行，界面计数可以顺序更新。
-    private async Task Run(Page page, string op)
+    private void BeginLoggedRun(Page page, Dictionary<string, string> arguments, string op, string? mode = null)
     {
-        if (_busy || _previewBusy || _checkingHalcon || page.ExecutedTasks.Contains(TaskName))
+        arguments["op"] = op;
+        UserStorage.EnsureLogs();
+        _currentLog = Path.Combine(LogFolder, $"{DateTime.Now:yyyyMMdd_HHmmss_fff}_{arguments["task"]}_{op}.log");
+        _writer = new StreamWriter(_currentLog, false, new UTF8Encoding(false));
+        _cancelPath = Path.Combine(LogFolder, Guid.NewGuid() + ".cancel");
+        arguments["cancel"] = _cancelPath;
+        _visible.Clear();
+        _progress.Value = 0;
+        _stopping = false;
+        SetBusy(true, page);
+        _status.Text = "正在检查输入…";
+        Append($"{arguments["task"]} / {op}{mode}，日志：{Path.GetFileName(_currentLog)}", true);
+    }
+
+    private void EndLoggedRun()
+    {
+        try { _writer?.Dispose(); }
+        catch (IOException) { }
+        _writer = null;
+        if (_cancelPath != null)
+        {
+            try { File.Delete(_cancelPath); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        _cancelPath = null;
+        SetBusy(false);
+    }
+
+    private Task Run(Page page, string op) => op is "tile" or "augment"
+        ? RunBatch(page, op, BatchMode.Full) : RunConversion(page, op);
+
+    private async Task RunConversion(Page page, string op)
+    {
+        if (!CanStartOperation || page.ExecutedTasks.Contains(page.TaskName))
             return;
-        string runTask = TaskName;
+        string runTask = page.TaskName;
         bool executed = false;
         var timer = Stopwatch.StartNew();
         try
         {
             var a = Collect(page);
             Validate(a, op);
-            a["op"] = op;
-            Directory.CreateDirectory(LogFolder);
-            _currentLog = Path.Combine(LogFolder, $"{DateTime.Now:yyyyMMdd_HHmmss_fff}_{TaskName}_{op}.log");
-            _writer = new StreamWriter(_currentLog, false, new UTF8Encoding(false)) { AutoFlush = false };
-            _cancelPath = Path.Combine(LogFolder, Guid.NewGuid() + ".cancel");
-            a["cancel"] = _cancelPath;
-            _visible.Clear();
-            _progress.Value = 0;
-            _stopping = false;
-            SetBusy(true, page);
-            _status.Text = "处理进行中";
-            Append($"{TaskName} / {op}，日志：{Path.GetFileName(_currentLog)}", true);
-            int ok = 0, bad = 0, outputs = 0, skipped = 0;
-            List<string>? files = null;
-            if (op != "export")
+            BeginLoggedRun(page, a, op);
+            int ok = 0, bad = 0;
+            if (op == "import")
             {
                 _status.Text = "正在检查标注数据类型...";
-                files = await Task.Run(() => DatasetFiles.ListImages(a["images"], a.GetValueOrDefault("recursive") == "1"));
+                var files = await Task.Run(() => DatasetFiles.ListImages(a["images"]));
                 if (files.Count == 0)
                     throw new ArgumentException("未找到支持的图像文件");
-                if (op == "augment" && a.GetValueOrDefault("keepEmpty") == "0")
-                {
-                    int total = files.Count;
-                    files = await Task.Run(() => files.Where(f => !Path.GetFileNameWithoutExtension(f)
-                        .EndsWith("_empty", StringComparison.OrdinalIgnoreCase)).ToList());
-                    skipped = total - files.Count;
-                    Append($"跳过 _empty 后缀图像：{skipped} 张，本次待增强 {files.Count} 张。", true);
-                    if (_stopping || files.Count == 0)
-                    {
-                        _status.Text = _stopping ? "已停止" : $"结束：全部 {skipped} 张图像已跳过，无需增强";
-                        _progress.Value = _stopping ? 0 : 100;
-                        Append(_status.Text, true);
-                        return;
-                    }
-                }
                 bool ambiguous = await Task.Run(() => CheckDatasetAnnotationTypes(a, files));
                 if (ambiguous)
                     Append("提示：" + FourPointNotice, true);
@@ -186,63 +190,52 @@ public sealed partial class MainWindow
                     return;
                 }
             }
-            if (op == "import" || op == "export")
+            string? mismatch = null, diagnostic = null;
+            executed = true;
+            int exit = await WorkerClient.RunAsync(HalconRuntime.Worker, a, line =>
             {
-                string? mismatch = null, diagnostic = null;
-                executed = true;
-                int exit = await WorkerClient.RunAsync(HalconRuntime.Worker, a,
-                                                       line =>
-                                                       {
-                                                           if (line.StartsWith("TASK_MISMATCH "))
-                                                           {
-                                                               var parts = line.Split(' ', 4);
-                                                               if (parts.Length == 4)
-                                                                   mismatch = AnnotationMismatch(parts[1], parts[2], parts[3]);
-                                                           }
-                                                           else if (line.StartsWith("PROGRESS "))
-                                                           {
-                                                               var n = line.Split(' ');
-                                                               if (n.Length == 3 && int.TryParse(n[1], out int i) &&
-                                                                   int.TryParse(n[2], out int total) && total > 0)
-                                                               {
-                                                                   _progress.Value = 100.0 * i / total;
-                                                                   _status.Text = $"已处理 {i}/{total}";
-                                                               }
-                                                           }
-                                                           else
-                                                           {
-                                                               if (line.StartsWith("FILE_OK "))
-                                                                   ok++;
-                                                               if (line.StartsWith("FILE_ERROR "))
-                                                                   bad++;
-                                                               if (line.StartsWith("ERROR "))
-                                                                   diagnostic = line[6..];
-                                                               Append(line);
-                                                           }
-                                                       });
-                if (mismatch != null)
+                if (line.StartsWith("TASK_MISMATCH "))
                 {
+                    var parts = line.Split(' ', 4);
+                    if (parts.Length == 4)
+                        mismatch = AnnotationMismatch(parts[1], parts[2], parts[3]);
+                }
+                else if (line.StartsWith("PROGRESS "))
+                {
+                    var parts = line.Split(' ');
+                    if (parts.Length == 3 && int.TryParse(parts[1], out int i) &&
+                        int.TryParse(parts[2], out int total) && total > 0)
+                    {
+                        _progress.Value = 100.0 * i / total;
+                        _status.Text = $"已处理 {i}/{total}";
+                    }
+                }
+                else
+                {
+                    if (line.StartsWith("FILE_OK "))
+                        ok++;
+                    if (line.StartsWith("FILE_ERROR "))
+                        bad++;
+                    if (line.StartsWith("ERROR "))
+                        diagnostic = line[6..];
+                    Append(line);
+                }
+            });
+            if (mismatch != null)
+            {
+                executed = false;
+                throw new ArgumentException(mismatch);
+            }
+            if (exit != 0 && !_stopping)
+            {
+                Append($"转换进程退出码：{exit}。请检查日志及输出文件。", true);
+                if (exit < 0 || diagnostic?.StartsWith("HALCON:") == true ||
+                    diagnostic?.StartsWith("当前转换程序未链接") == true)
                     executed = false;
-                    throw new ArgumentException(mismatch);
-                }
-                if (exit != 0 && !_stopping)
-                {
-                    Append($"转换进程退出码：{exit}。请检查日志及输出文件。", true);
-                    if (exit < 0 || diagnostic?.StartsWith("HALCON:") == true ||
-                        diagnostic?.StartsWith("当前转换程序未链接") == true)
-                        executed = false;
-                    throw new IOException(HalconRuntime.FailureMessage(exit, diagnostic));
-                }
+                throw new IOException(HalconRuntime.FailureMessage(exit, diagnostic));
             }
-            else
-            {
-                executed = true;
-                (ok, bad, outputs) = await RunImageBatches(a, files!);
-            }
-            _status.Text = _stopping ? "已停止" : $"结束：成功 {ok}，失败 {bad}{(skipped > 0 ? $"，跳过 {skipped}" : "")}";
-            Append(
-                $"{_status.Text}；{(op is "tile" or "augment"?$"输出 {outputs} 对图像/标签；":"")}耗时 {timer.Elapsed.TotalSeconds:F2} 秒；详细日志保留在日志目录。",
-                true);
+            _status.Text = _stopping ? "已停止" : $"结束：成功 {ok}，失败 {bad}";
+            Append($"{_status.Text}；耗时 {timer.Elapsed.TotalSeconds:F2} 秒；详细日志保留在日志目录。", true);
         }
         catch (Exception e)
         {
@@ -252,46 +245,29 @@ public sealed partial class MainWindow
         }
         finally
         {
-            try
-            {
-                _writer?.Dispose();
-            }
-            catch
-            {
-            }
-            _writer = null;
-            if (_cancelPath != null)
-            {
-                try
-                {
-                    File.Delete(_cancelPath);
-                }
-                catch
-                {
-                }
-            }
-            _cancelPath = null;
             if (executed)
                 page.ExecutedTasks.Add(runTask);
-            SetBusy(false);
+            EndLoggedRun();
         }
     }
 
     private void Cancel_Click(object sender, RoutedEventArgs e)
     {
-        _stopping = true;
         _cancel.IsEnabled = false;
         _status.Text = "正在停止（等待安全检查点）";
         if (_cancelPath == null)
+        {
+            _stopping = true;
             return;
+        }
         try
         {
             // 各个 worker 在样本边界读取同一个标记，允许完成正在提交的图像与标签。
             File.WriteAllText(_cancelPath, "cancel");
+            _stopping = true;
         }
         catch (Exception ex)
         {
-            _stopping = false;
             _cancel.IsEnabled = true;
             _status.Text = "停止请求失败，请重试";
             Append("停止标记写入失败：" + ex.Message, true);
@@ -302,7 +278,7 @@ public sealed partial class MainWindow
     {
         try
         {
-            Directory.CreateDirectory(LogFolder);
+            UserStorage.EnsureLogs();
             Process.Start(new ProcessStartInfo(LogFolder) { UseShellExecute = true });
         }
         catch (Exception ex)

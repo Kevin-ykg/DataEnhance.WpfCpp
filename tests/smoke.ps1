@@ -27,17 +27,19 @@ foreach($task in @('Det','Seg','Obb')){
     Set-Content $label $row -Encoding utf8
     $common=@('task',$task,'image',$image,'label',$label)
     Exec-Worker $worker ($common+@('op','tile','outImages',$tiles,'outLabels',$tl,'width','64','height','64','strideX','50','strideY','50','minArea','1')) | Out-Null
-    Assert ((Get-ChildItem $tiles -File).Count -eq 4) "$task four tiles"
+    Assert ((Get-ChildItem $tiles -File -Filter '*.png').Count -eq 4) "$task four tiles"
+    Assert ((Get-ChildItem $tiles -File -Filter '*.origin.tsv').Count -eq 4) "$task four tile origins"
     Assert ((Get-ChildItem $tl -File).Count -eq 4) "$task four labels"
     $first=Get-Content "$tl\测试图_x0_y0.txt"
     if($task -eq 'Det'){Assert ($first -match '^1 0\.62500000 0\.54687500 0\.62500000 0\.46875000$') 'DET normalized exact crop geometry'}
-    foreach($f in Get-ChildItem $tiles -File){$im=[Drawing.Image]::FromFile($f.FullName);try{Assert ($im.Width -eq 64 -and $im.Height -eq 64) 'tile size'}finally{$im.Dispose()}}
+    foreach($f in Get-ChildItem $tiles -File -Filter '*.png'){$im=[Drawing.Image]::FromFile($f.FullName);try{Assert ($im.Width -eq 64 -and $im.Height -eq 64) 'tile size'}finally{$im.Dispose()}}
     Exec-Worker $worker ($common+@('op','preview','preview',"$base\preview.png")) | Out-Null
     Assert (Test-Path "$base\preview.png") 'preview'
     $ops=@('rotate','perspective','shift','flip','brightness','contrast','noise','cutout')
     foreach($op in $ops){$oi="$aug\$op";$ol="$al\$op";New-Item -ItemType Directory -Path $oi,$ol | Out-Null;$switches=@();foreach($k in $ops){$switches+=@($k, $(if($k-eq$op){'1'}else{'0'}),($k+'Rate'),'1')}
         Exec-Worker $worker ($common+@('op','augment','outImages',$oi,'outLabels',$ol,'count','1','minArea','1')+$switches) | Out-Null
-        Assert ((Get-ChildItem $oi -File).Count -eq 1) "$task $op produced image"
+        Assert ((Get-ChildItem $oi -File -Filter '*.png').Count -eq 1) "$task $op produced image"
+        Assert ((Get-ChildItem $oi -File -Filter '*.origin.tsv').Count -eq 1) "$task $op produced origin"
         Assert ((Get-ChildItem $ol -File).Count -eq 1) "$task $op produced label"
     }
     # Invalid files fail locally; the next valid file can still be processed.

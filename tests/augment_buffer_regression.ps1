@@ -1,9 +1,10 @@
-﻿param([string]$BaselineWorker)
+﻿param([string]$BaselineWorker,[string]$AppDirectory)
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
 if(!$BaselineWorker){$BaselineWorker="$root\build\perf-baseline-v2\VisionWorker.exe"}
 if(!(Test-Path $BaselineWorker)){throw 'Provide previous worker executable'}
-$worker="$root\release\VisionWorker.exe"
+if (!$AppDirectory) { $AppDirectory = Join-Path $root 'release' }
+$worker=Join-Path (Resolve-Path -LiteralPath $AppDirectory).Path 'VisionWorker.exe'
 $run=Join-Path $PSScriptRoot ('run_augment_buffers_'+(Get-Date -Format 'yyyyMMdd_HHmmss_fff'))
 New-Item -ItemType Directory -Path $run|Out-Null
 Add-Type -AssemblyName System.Drawing
@@ -23,10 +24,10 @@ foreach($task in 'Det','Seg','Obb'){
         foreach($op in 'rotate','perspective','shift','flip','brightness','contrast','noise','cutout'){$argv+=@($op,'1',($op+'Rate'),'1')}
         $out=& $exe @argv 2>&1
         if($LASTEXITCODE-ne0){throw "$task $mode failed: $out"}
-        if((Get-ChildItem $oi -File).Count-ne5-or(Get-ChildItem $ol -File).Count-ne5){throw "$task $mode output count"}
+        if((Get-ChildItem $oi -File -Filter '*.png').Count-ne5-or(Get-ChildItem $ol -File).Count-ne5){throw "$task $mode output count"}
     }
     foreach($kind in 'images','labels'){
-        foreach($f in Get-ChildItem "$run\${task}_old_$kind" -File){
+        foreach($f in Get-ChildItem "$run\${task}_old_$kind" -File | Where-Object Extension -ne '.tsv'){
             if((Get-FileHash $f.FullName).Hash-ne(Get-FileHash "$run\${task}_new_$kind\$($f.Name)").Hash){throw "Buffer reuse changed $task $kind $($f.Name)"}
         }
     }

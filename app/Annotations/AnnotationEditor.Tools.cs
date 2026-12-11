@@ -15,6 +15,40 @@ public partial class AnnotationEditor
     private CopiedShape? _copied;
     private AnnotationTool _tool;
     private bool _loadingModel, _closed;
+    private CancellationTokenSource? _modelLoad;
+
+    private CancellationTokenSource BeginModelLoad(string stage)
+    {
+        _loadingModel = true;
+        _modelLoad = new();
+        ModelLoadingStage.Text = stage;
+        ModelLoadingPanel.Visibility = Visibility.Visible;
+        CancelModelLoad.IsEnabled = true;
+        UpdateButtons();
+        return _modelLoad;
+    }
+
+    private IProgress<string> ModelProgress(CancellationTokenSource load) => new Progress<string>(stage =>
+    {
+        if (ReferenceEquals(_modelLoad, load) && !load.IsCancellationRequested && !_closed)
+            ModelLoadingStage.Text = stage;
+    });
+
+    private void FinishModelLoad()
+    {
+        _modelLoad = null;
+        _loadingModel = false;
+        ModelLoadingPanel.Visibility = Visibility.Collapsed;
+        if (!_closed)
+            UpdateButtons();
+    }
+
+    private void CancelModelLoad_Click(object sender, RoutedEventArgs e)
+    {
+        _modelLoad?.Cancel();
+        CancelModelLoad.IsEnabled = false;
+        ModelLoadingStage.Text = "正在取消加载并释放资源…";
+    }
 
     private void UpdateToolbar()
     {
@@ -36,6 +70,7 @@ public partial class AnnotationEditor
         SmartOptions.Visibility = _tool == AnnotationTool.Smart ? Visibility.Visible : Visibility.Collapsed;
         SmartModelName.Text = _smart.Model?.Name ?? "";
         SmartModelName.ToolTip = _smart.Model?.Folder;
+        UpdateSmartPromptActions();
         foreach (var entry in PointPromptModels.Items.OfType<MenuItem>())
             if (entry.Tag is string name)
                 entry.IsEnabled = PointPromptModel.ModelAvailable(Path.Combine(PointPromptModel.ModelsRoot, name));
@@ -47,8 +82,10 @@ public partial class AnnotationEditor
         if (_loading || _image?.Photo == null || (tool != AnnotationTool.Pan && !CanEdit))
             return;
         if (_tool != tool)
-            _smart.Reset();
+            ResetSmartPrompts();
         _tool = tool;
+        if (tool is AnnotationTool.Draw or AnnotationTool.Select)
+            ObjectTabs.SelectedItem = ObjectsTab;
         Surface.SetTool(tool);
         if (focus)
             Surface.Focus();
@@ -133,30 +170,38 @@ public partial class AnnotationEditor
     {
         if (_loadingModel)
             return;
-        _loadingModel = true;
-        _smart.Reset();
-        UpdateButtons();
-        ShowNote("正在加载本地 ONNX 模型…");
+        using var load = BeginModelLoad("准备点提示模型");
+        ResetSmartPrompts();
+        var progress = ModelProgress(load);
         try
         {
-            var model = await Task.Run(() => new PointPromptModel(folder));
-            if (_closed)
+            var model = await Task.Run(() => new PointPromptModel(folder, progress, load.Token), load.Token);
+            if (_closed || load.IsCancellationRequested)
             {
                 model.Dispose();
+                load.Token.ThrowIfCancellationRequested();
                 return;
             }
             _smart.SetModel(model);
             SetTool(AnnotationTool.Smart);
-            ShowNote(CanEdit ? $"已加载 {model.Name}。悬停预览，单击采纳。" : $"已加载 {model.Name}。打开图像即可使用智能标注。");
+            if (CanEdit)
+                ShowModeHint();
+            else
+                ShowNote($"已加载 {model.Name}。打开图像即可使用智能标注。");
+        }
+        catch (OperationCanceledException) when (load.IsCancellationRequested)
+        {
+            if (!_closed)
+                ShowNote("已取消模型加载。");
         }
         catch (Exception ex)
         {
-            ShowNote("加载模型失败 · " + ex.Message, true);
+            if (!_closed)
+                ShowNote("加载模型失败 · " + ex.Message, true);
         }
         finally
         {
-            _loadingModel = false;
-            UpdateButtons();
+            FinishModelLoad();
         }
     }
 
@@ -164,24 +209,13 @@ public partial class AnnotationEditor
     {
         if (ShowCrosshair.IsChecked == true)
             CursorValue.Text = point.HasValue ? $"{point.Value.X:F0}, {point.Value.Y:F0} px" : "";
-        if (_tool != AnnotationTool.Smart || _loadingModel || !CanEdit)
+        if (_tool != AnnotationTool.Smart || _loadingModel || !CanEdit || MultiPromptActive)
             return;
         bool smallTarget = SmallTarget.IsChecked == true;
         if (point is Point position && _image?.Photo != null)
         {
-            int offset = 0;
-            if (smallTarget && ContourOffsetMode.SelectedIndex > 0)
-            {
-                if (!int.TryParse(ContourOffsetPixels.Text, NumberStyles.None, CultureInfo.InvariantCulture, out offset))
-                {
-                    _smart.Reset();
-                    ShowNote("请输入非负的整数像素数。", true);
-                    return;
-                }
-                if (ContourOffsetMode.SelectedIndex == 2)
-                    offset = -offset;
-            }
-            _smart.Aim(_image.Photo, _dataset!.Options.Task, position, smallTarget, offset);
+            if (TryGetSmartOffset(out int offset))
+                _smart.Aim(_image.Photo, _dataset!.Options.Task, position, smallTarget, offset);
         }
         else if (_smart.Reset())
             ShowModeHint();
@@ -189,7 +223,7 @@ public partial class AnnotationEditor
 
     private void AcceptSmartLabel(Point point, double tolerance)
     {
-        if (!CanEdit || _tool != AnnotationTool.Smart)
+        if (!CanEdit || _tool != AnnotationTool.Smart || MultiPromptActive)
             return;
         if (_smart.At(point, tolerance) is Point[] shape)
         {
@@ -206,6 +240,9 @@ public partial class AnnotationEditor
     internal void ReleaseSmartLabel()
     {
         _closed = true;
+        _modelLoad?.Cancel();
+        CancelPhotoPrefetch();
+        _imageInspection?.Cancel();
         _smart.SetModel(null);
         _trainedModel?.Dispose();
     }
@@ -221,7 +258,7 @@ public partial class AnnotationEditor
     {
         if (_dataset == null)
             return;
-        int index = Array.FindIndex(_dataset.Images, _imageIndex + 1, image => !image.HasLabel);
+        int index = Array.FindIndex(_dataset.Images, _imageIndex + 1, image => image.State == AnnotationImageState.Unlabeled);
         if (index < 0)
             ShowNote("后续图像均已有标签。");
         else
@@ -238,6 +275,11 @@ public partial class AnnotationEditor
 
     private void SmallTarget_Click(object sender, RoutedEventArgs e)
     {
+        if (MultiPromptActive)
+        {
+            RefreshSmartPrompts();
+            return;
+        }
         _smart.Reset();
         ShowNote(SmallTarget.IsChecked == true
             ? "小目标细化已启用。将鼠标停在目标内部，看到轮廓后单击采纳。"
@@ -247,7 +289,12 @@ public partial class AnnotationEditor
     private void ContourOffset_Changed(object sender, RoutedEventArgs e)
     {
         if (IsLoaded && _tool == AnnotationTool.Smart && SmallTarget.IsChecked == true)
-            _smart.Reset();
+        {
+            if (MultiPromptActive)
+                RefreshSmartPrompts();
+            else
+                _smart.Reset();
+        }
     }
     private void PanTool_Click(object sender, RoutedEventArgs e) => SetTool(AnnotationTool.Pan);
     private void ActualSize_Click(object sender, RoutedEventArgs e) => Surface.ZoomActualSize();

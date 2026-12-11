@@ -1,20 +1,28 @@
 #include "core.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <cwctype>
 #include <fstream>
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <memory>
+#include <optional>
 #include <opencv2/core/utils/logger.hpp>
 #include <set>
 #include <sstream>
 #include <system_error>
 #include <wincodec.h>
 #include <windows.h>
+#include <bcrypt.h>
 #include <wrl/client.h>
+#include <array>
 #pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "bcrypt.lib")
 namespace ds
 {
 std::string utf8(const std::wstring &s)
@@ -50,6 +58,79 @@ std::string readText(const fs::path &p)
         throw std::runtime_error("Cannot read: " + utf8(p.wstring()));
     return {std::istreambuf_iterator<char>(f), {}};
 }
+
+static std::wstring nativePath(const fs::path &path)
+{
+    auto name = path.is_absolute() ? path.native() : fs::absolute(path).native();
+    if (name.size() < MAX_PATH || name.rfind(L"\\\\?\\", 0) == 0)
+        return name;
+    name = fs::path(name).lexically_normal().native();
+    if (name.rfind(L"\\\\", 0) == 0)
+        return L"\\\\?\\UNC\\" + name.substr(2);
+    return L"\\\\?\\" + name;
+}
+
+// 从同一个句柄读取长度和内容，合并此前独立的存在性、大小和内容查询。
+class InputFile
+{
+    HANDLE _handle;
+
+public:
+    explicit InputFile(const fs::path &path)
+        : _handle(CreateFileW(nativePath(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr))
+    {
+        if (_handle != INVALID_HANDLE_VALUE)
+            return;
+        const auto error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+            throw std::system_error(static_cast<int>(error), std::system_category(), "Cannot read: " + utf8(path.wstring()));
+    }
+    InputFile(const InputFile &) = delete;
+    InputFile &operator=(const InputFile &) = delete;
+    ~InputFile()
+    {
+        if (*this)
+            CloseHandle(_handle);
+    }
+
+    explicit operator bool() const noexcept { return _handle != INVALID_HANDLE_VALUE; }
+
+    uint64_t size() const
+    {
+        LARGE_INTEGER length{};
+        if (!GetFileSizeEx(_handle, &length))
+            throw std::runtime_error("Cannot read input size");
+        return static_cast<uint64_t>(length.QuadPart);
+    }
+
+    void read(void *data, DWORD length) const
+    {
+        auto *bytes = static_cast<unsigned char *>(data);
+        while (length > 0)
+        {
+            DWORD read = 0;
+            if (!ReadFile(_handle, bytes, length, &read, nullptr) || read == 0)
+                throw std::runtime_error("Input read failed");
+            bytes += read;
+            length -= read;
+        }
+    }
+};
+
+std::optional<std::string> readBoundedText(const fs::path &p, size_t maxBytes, const char *oversized)
+{
+    InputFile input(p);
+    if (!input)
+        return std::nullopt;
+    const auto size = input.size();
+    if (size > maxBytes || size > MAXDWORD)
+        throw std::runtime_error(oversized);
+    std::string text(static_cast<size_t>(size), '\0');
+    input.read(text.data(), static_cast<DWORD>(size));
+    return text;
+}
+
 void writeText(const fs::path &p, const std::string &s)
 {
     std::ofstream f(p, std::ios::binary | std::ios::trunc);
@@ -157,19 +238,76 @@ void configureOpenCv()
     cv::utils::logging::setLogLevel(cv::utils::logging::LOG_LEVEL_WARNING);
     cv::setNumThreads(1);
 }
-// Windows 下用文件系统路径读入字节，然后交给 OpenCV 解码，兼容中文路径。
-cv::Mat readImage(const fs::path &p)
+// 以原始文件字节标识原图。正常解码直接复用压缩缓冲区，复制负样本时按块读取。
+class Sha256
 {
-    auto size = fs::file_size(p);
+    BCRYPT_HASH_HANDLE hash = nullptr;
+public:
+    Sha256()
+    {
+        if (BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash, nullptr, 0, nullptr, 0, 0) < 0)
+            throw std::runtime_error("Cannot initialize SHA-256");
+    }
+    Sha256(const Sha256 &) = delete;
+    Sha256 &operator=(const Sha256 &) = delete;
+    ~Sha256() { BCryptDestroyHash(hash); }
+    void update(unsigned char *data, size_t length)
+    {
+        if (BCryptHashData(hash, data, static_cast<ULONG>(length), 0) < 0)
+            throw std::runtime_error("Cannot hash image bytes");
+    }
+    std::string finish()
+    {
+        std::array<unsigned char, 32> bytes{};
+        if (BCryptFinishHash(hash, bytes.data(), static_cast<ULONG>(bytes.size()), 0) < 0)
+            throw std::runtime_error("Cannot finalize image checksum");
+        constexpr char hex[] = "0123456789abcdef";
+        std::string result;
+        result.reserve(64);
+        for (auto byte : bytes)
+        {
+            result += hex[byte >> 4];
+            result += hex[byte & 15];
+        }
+        return result;
+    }
+};
+
+std::string imageSha256(const fs::path &p)
+{
+    std::ifstream stream(p, std::ios::binary);
+    if (!stream)
+        throw std::runtime_error("Cannot read image for SHA-256");
+    std::array<unsigned char, 64 * 1024> bytes{};
+    Sha256 sha;
+    while (stream.read(reinterpret_cast<char *>(bytes.data()), bytes.size()) || stream.gcount() > 0)
+        sha.update(bytes.data(), static_cast<size_t>(stream.gcount()));
+    if (!stream.eof() || stream.bad())
+        throw std::runtime_error("Image read failed");
+    return sha.finish();
+}
+
+// Windows 下用文件系统路径读入字节，然后交给 OpenCV 解码，兼容中文路径。
+cv::Mat readImage(const fs::path &p, std::string *sourceSha256)
+{
+    InputFile input(p);
+    if (!input)
+        throw std::runtime_error("Image read failed: " + utf8(p.wstring()));
+    auto size = input.size();
     if (size == 0 || size > 1024ull * 1024 * 1024)
         throw std::runtime_error("Invalid/oversized image file");
-    std::vector<unsigned char> bytes((size_t)size);
-    std::ifstream f(p, std::ios::binary);
-    if (!f.read((char *)bytes.data(), bytes.size()))
-        throw std::runtime_error("Image read failed");
+    std::vector<unsigned char> bytes(static_cast<size_t>(size));
+    input.read(bytes.data(), static_cast<DWORD>(size));
+    // 保持原始像素排列，让原生裁切窗口与 WPF 标注坐标使用同一图像方向。
     auto img = cv::imdecode(bytes, cv::IMREAD_COLOR | cv::IMREAD_IGNORE_ORIENTATION);
     if (img.empty())
         throw std::runtime_error("Invalid image");
+    if (sourceSha256)
+    {
+        Sha256 sha;
+        sha.update(bytes.data(), bytes.size());
+        *sourceSha256 = sha.finish();
+    }
     return img;
 }
 
@@ -220,7 +358,7 @@ bool isJpeg(const fs::path &p)
     unsigned char magic[2]{};
     return bool(f.read(reinterpret_cast<char *>(magic), 2)) && magic[0] == 0xff && magic[1] == 0xd8;
 }
-void writeImage(const fs::path &p, const cv::Mat &image)
+static std::vector<uchar> encodeImage(const fs::path &p, const cv::Mat &image)
 {
     std::vector<uchar> b;
     auto ext = p.extension().string();
@@ -228,6 +366,11 @@ void writeImage(const fs::path &p, const cv::Mat &image)
                       ext == ".jpg" || ext == ".jpeg" ? std::vector<int>{cv::IMWRITE_JPEG_QUALITY, 95}
                                                       : std::vector<int>{}))
         throw std::runtime_error("Image encode failed");
+    return b;
+}
+void writeImage(const fs::path &p, const cv::Mat &image)
+{
+    auto b = encodeImage(p, image);
     std::ofstream f(p, std::ios::binary | std::ios::trunc);
     if (!f.write((char *)b.data(), b.size()))
         throw std::runtime_error("Image write failed");
@@ -263,7 +406,8 @@ static double area(const Poly &p)
 }
 Labels readLabels(const fs::path &p, cv::Size sz, Task t, bool degrees, bool missing)
 {
-    if (!fs::exists(p))
+    auto text = readBoundedText(p, 64 * 1024 * 1024, "Label too large");
+    if (!text)
     {
         if (missing)
         {
@@ -272,12 +416,9 @@ Labels readLabels(const fs::path &p, cv::Size sz, Task t, bool degrees, bool mis
         }
         throw std::runtime_error("Missing label: " + utf8(p.filename().wstring()));
     }
-    if (fs::file_size(p) > 64ull * 1024 * 1024)
-        throw std::runtime_error("Label too large");
-    auto text = readText(p);
-    if (text.rfind("\xef\xbb\xbf", 0) == 0)
-        text.erase(0, 3);
-    std::istringstream in(text);
+    if (text->rfind("\xef\xbb\xbf", 0) == 0)
+        text->erase(0, 3);
+    std::istringstream in(std::move(*text));
     in.imbue(std::locale::classic());
     std::string row;
     Labels out;
@@ -549,6 +690,7 @@ static std::vector<Poly> splitClippedWalk(const Poly &p, cv::Rect2f r)
 Labels clipped(const Labels &labels, Task t, cv::Rect2f r, double minArea, bool partial)
 {
     Labels out;
+    const auto areaThreshold = std::max(1e-5, minArea);
     for (auto &l : labels)
     {
         auto b = bounds(l.points);
@@ -560,12 +702,10 @@ Labels clipped(const Labels &labels, Task t, cv::Rect2f r, double minArea, bool 
         auto p = inside ? l.points : clipPoly(l.points, r);
         if (area(p) < 1e-5)
             continue;
-        std::vector<Poly> parts =
-            (t == Task::Seg && !inside) ? splitClippedWalk(p, r) : std::vector<Poly>{std::move(p)};
-        for (auto &component : parts)
+        auto addComponent = [&](Poly &component)
         {
-            if (area(component) < std::max(1e-5, minArea))
-                continue;
+            if (area(component) < areaThreshold)
+                return;
             for (auto &q : component)
             {
                 q.x -= r.x;
@@ -600,9 +740,15 @@ Labels clipped(const Labels &labels, Task t, cv::Rect2f r, double minArea, bool 
                 rr.size.height *= std::max(0.f, factor);
                 component = rectPoints(rr);
             }
-            if (area(component) >= std::max(1e-5, minArea))
+            if (area(component) >= areaThreshold)
                 out.push_back({l.id, std::move(component)});
-        }
+        };
+        // 只有跨越裁切边界的 Seg 轮廓可能分成多个部分。
+        if (t == Task::Seg && !inside)
+            for (auto &component : splitClippedWalk(p, r))
+                addComponent(component);
+        else
+            addComponent(p);
     }
     return out;
 }
@@ -650,40 +796,140 @@ fs::path uniqueTemporaryPath(const fs::path &destination)
            (destination.stem().wstring() + L".partial-" + token + destination.extension().wstring());
 }
 static void commitPair(const fs::path &image, const fs::path &label, const std::string &text,
-                       const std::function<void(const fs::path &)> &write)
+                       const std::string &origin, const std::function<void(const fs::path &)> &write)
 {
-    if (fs::exists(image) || fs::exists(label))
+    auto provenance = image;
+    provenance += L".origin.tsv";
+    if (fs::exists(image) || fs::exists(label) || (!origin.empty() && fs::exists(provenance)))
         throw std::runtime_error("Output already exists: " + utf8(image.filename().wstring()));
     auto ti = uniqueTemporaryPath(image), tl = uniqueTemporaryPath(label);
-    bool moved = false;
+    fs::path to;
+    bool movedLabel = false, movedOrigin = false;
     try
     {
         write(ti);
         writeText(tl, text);
-        fs::rename(ti, image);
-        moved = true;
+        if (!origin.empty())
+        {
+            to = uniqueTemporaryPath(provenance);
+            writeText(to, origin);
+            fs::rename(to, provenance);
+            movedOrigin = true;
+        }
         fs::rename(tl, label);
+        movedLabel = true;
+        // 图像最后发布。即使进程被强制结束，也不会出现已发布的图像缺少本次来源记录。
+        fs::rename(ti, image);
     }
     catch (...)
     {
         std::error_code ec;
         fs::remove(ti, ec);
         fs::remove(tl, ec);
-        if (moved)
-            fs::remove(image, ec);
+        if (!to.empty())
+            fs::remove(to, ec);
+        if (movedLabel)
+            fs::remove(label, ec);
+        if (movedOrigin)
+            fs::remove(provenance, ec);
         throw;
     }
 }
 
-void savePair(const fs::path &image, const fs::path &label, const cv::Mat &img, const std::string &text)
+// 保持暂存文件的句柄打开，以无覆盖方式重命名和按句柄回滚，省去关闭后重新打开。
+class OutputFile
 {
-    commitPair(image, label, text, [&](const fs::path &tmp) { writeImage(tmp, img); });
+    HANDLE _handle;
+    bool _committed = false;
+
+    static void fail(const char *message)
+    {
+        const auto error = GetLastError();
+        throw std::system_error(static_cast<int>(error), std::system_category(), message);
+    }
+
+public:
+    explicit OutputFile(const fs::path &path)
+        : _handle(CreateFileW(nativePath(path).c_str(), GENERIC_WRITE | DELETE, FILE_SHARE_READ, nullptr,
+                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr))
+    {
+        if (_handle == INVALID_HANDLE_VALUE)
+            fail("Cannot create output");
+    }
+    OutputFile(const OutputFile &) = delete;
+    OutputFile &operator=(const OutputFile &) = delete;
+    ~OutputFile()
+    {
+        if (!_committed)
+        {
+            FILE_DISPOSITION_INFO remove{TRUE};
+            SetFileInformationByHandle(_handle, FileDispositionInfo, &remove, sizeof(remove));
+        }
+        CloseHandle(_handle);
+    }
+
+    void write(const void *data, size_t length)
+    {
+        const auto *bytes = static_cast<const unsigned char *>(data);
+        while (length > 0)
+        {
+            const auto count = static_cast<DWORD>(std::min<size_t>(length, MAXDWORD));
+            DWORD written = 0;
+            if (!WriteFile(_handle, bytes, count, &written, nullptr))
+                fail("Cannot write output");
+            if (written == 0)
+                throw std::runtime_error("Output write made no progress");
+            bytes += written;
+            length -= written;
+        }
+    }
+
+    void renameTo(const fs::path &path)
+    {
+        const auto name = nativePath(path);
+        const auto nameBytes = name.size() * sizeof(wchar_t);
+        const auto size = static_cast<DWORD>(sizeof(FILE_RENAME_INFO) + nameBytes);
+        auto memory = std::make_unique<unsigned char[]>(size);
+        auto *info = new (memory.get()) FILE_RENAME_INFO{};
+        info->FileNameLength = static_cast<DWORD>(nameBytes);
+        std::memcpy(info->FileName, name.data(), nameBytes);
+        if (!SetFileInformationByHandle(_handle, FileRenameInfo, info, size))
+            fail("Cannot publish output");
+    }
+
+    void commit() noexcept { _committed = true; }
+};
+
+void savePair(const fs::path &image, const fs::path &label, const cv::Mat &img, const std::string &text,
+              const std::string &origin)
+{
+    auto encoded = encodeImage(image, img);
+    OutputFile outputImage(uniqueTemporaryPath(image));
+    outputImage.write(encoded.data(), encoded.size());
+    // 保持标签句柄独占写入，只有整个样本提交后才让后续工作读取它。
+    OutputFile outputLabel(label);
+    outputLabel.write(text.data(), text.size());
+    std::optional<OutputFile> outputOrigin;
+    if (!origin.empty())
+    {
+        auto provenance = image;
+        provenance += L".origin.tsv";
+        // 来源文件独占创建。图像发布前没有读者会把该来源识别成一张完成的样本。
+        outputOrigin.emplace(provenance);
+        outputOrigin->write(origin.data(), origin.size());
+    }
+    outputImage.renameTo(image);
+    outputLabel.commit();
+    outputImage.commit();
+    if (outputOrigin)
+        outputOrigin->commit();
 }
 
 // 直接保留 JPEG 压缩字节可省去重复编码并保持原画质。
-void copyImagePair(const fs::path &source, const fs::path &image, const fs::path &label, const std::string &text)
+void copyImagePair(const fs::path &source, const fs::path &image, const fs::path &label, const std::string &text,
+                   const std::string &origin)
 {
-    commitPair(image, label, text, [&](const fs::path &tmp) {
+    commitPair(image, label, text, origin, [&](const fs::path &tmp) {
         if (!fs::copy_file(source, tmp, fs::copy_options::overwrite_existing))
             throw std::runtime_error("Image copy failed");
     });

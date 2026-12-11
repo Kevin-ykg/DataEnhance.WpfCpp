@@ -7,12 +7,13 @@ using System.Windows;
 namespace DataEnhance.Annotations;
 
 internal sealed record ModelCandidate(int ClassId, string? Name, double Score, Point[] Vertices);
+internal sealed record ModelPrediction(int Width, int Height, ModelCandidate[] Candidates);
 
 /// <summary>持有单个 YOLO 推理子进程。编辑器串行发送请求，返回点使用原图像素坐标。</summary>
 internal sealed class TrainedModel : IDisposable
 {
     private sealed record Prediction(int Id, string? Name, double Score, double[][] Points);
-    private sealed record Reply(bool Ok, string? Error, string? Runtime, int Width, int Height, Prediction[]? Objects);
+    private sealed record Reply(bool Ok, string? Error, string? Runtime, int Width, int Height, Prediction[]? Objects, string? Stage);
     private static readonly JsonSerializerOptions Protocol = new(JsonSerializerDefaults.Web);
     private const string Prefix = "DATAENHANCE ";
     private readonly Process _process;
@@ -22,8 +23,10 @@ internal sealed class TrainedModel : IDisposable
     internal string Path { get; }
     internal AnnotationTask Task { get; }
     internal string Runtime { get; private set; } = "";
+    internal string CacheKey { get; private set; } = "";
+    internal bool IsRunning => !_disposed && !_process.HasExited;
     private static string RuntimeFolder => System.IO.Path.Combine(AppContext.BaseDirectory, "Inference");
-    private static string PythonSetting => System.IO.Path.Combine(RuntimeFolder, "python-path.txt");
+    private static string LegacyPythonSetting => System.IO.Path.Combine(RuntimeFolder, "python-path.txt");
 
     private TrainedModel(string path, AnnotationTask task, Process process)
     {
@@ -36,8 +39,8 @@ internal sealed class TrainedModel : IDisposable
     internal static string? ConfiguredPython()
     {
         string? value = Environment.GetEnvironmentVariable("DATAENHANCE_YOLO_PYTHON");
-        if (string.IsNullOrWhiteSpace(value) && File.Exists(PythonSetting))
-            value = File.ReadAllText(PythonSetting).Trim();
+        if (string.IsNullOrWhiteSpace(value))
+            value = UserStorage.ReadPython(LegacyPythonSetting);
         if (!string.IsNullOrWhiteSpace(value) && File.Exists(value))
             return value;
         string? conda = Environment.GetEnvironmentVariable("CONDA_PREFIX");
@@ -45,17 +48,20 @@ internal sealed class TrainedModel : IDisposable
         return candidate != null && File.Exists(candidate) ? candidate : null;
     }
 
-    internal static void StorePython(string executable)
-    {
-        Directory.CreateDirectory(RuntimeFolder);
-        File.WriteAllText(PythonSetting, executable, new UTF8Encoding(false));
-    }
+    internal static void StorePython(string executable) => UserStorage.StorePython(executable);
 
-    internal static async Task<TrainedModel> Open(string python, string path, AnnotationTask task)
+    internal static Task<TrainedModel> Open(string python, string path, AnnotationTask task) =>
+        OpenCancelable(python, path, task, null, default);
+
+    internal static async Task<TrainedModel> OpenCancelable(string python, string path, AnnotationTask task,
+                                                          IProgress<string>? progress, CancellationToken cancellation)
     {
+        cancellation.ThrowIfCancellationRequested();
+        progress?.Report("启动 Python 推理进程");
         string script = System.IO.Path.Combine(RuntimeFolder, "yolo_worker.py");
         if (!File.Exists(script))
             throw new FileNotFoundException("发布目录缺少 Inference/yolo_worker.py。");
+        var modelStamp = BatchImageStamp.Read(path);
         var start = new ProcessStartInfo(python)
         {
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
@@ -68,7 +74,7 @@ internal sealed class TrainedModel : IDisposable
             System.IO.Path.PathSeparator + pythonRoot + System.IO.Path.PathSeparator + start.Environment["PATH"];
         start.Environment["PYTHONIOENCODING"] = "utf-8";
         start.Environment["PYTHONDONTWRITEBYTECODE"] = "1";
-        start.Environment["YOLO_CONFIG_DIR"] = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "DataEnhance-Yolo");
+        start.Environment["YOLO_CONFIG_DIR"] = UserStorage.EnsureYoloConfig();
         foreach (string arg in new[] { "-u", script, path, task == AnnotationTask.Seg ? "segment" :
                                        task == AnnotationTask.Obb ? "obb" : "detect" })
             start.ArgumentList.Add(arg);
@@ -79,8 +85,11 @@ internal sealed class TrainedModel : IDisposable
             if (!model._process.Start())
                 throw new IOException("无法启动所选 Python。");
             model._process.BeginErrorReadLine();
-            Reply response = await model.ReadReply();
+            Reply response = await model.ReadReply(cancellation, progress);
             model.Runtime = response.Runtime ?? throw new IOException("推理进程缺少运行时信息。");
+            if (BatchImageStamp.Read(path) != modelStamp)
+                throw new IOException("加载期间模型文件已修改。请重新加载。");
+            model.CacheKey = $"{model.Path}\n{modelStamp}\n{model.Runtime}";
             return model;
         }
         catch
@@ -91,6 +100,9 @@ internal sealed class TrainedModel : IDisposable
     }
 
     internal async Task<ModelCandidate[]> Predict(string image, Size size, double confidence)
+        => (await PredictFrame(image, confidence, size)).Candidates;
+
+    internal async Task<ModelPrediction> PredictFrame(string image, double confidence, Size? expectedSize = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         try
@@ -99,9 +111,12 @@ internal sealed class TrainedModel : IDisposable
             await _process.StandardInput.FlushAsync();
             Reply reply = await ReadReply();
             // 若图像在加载到画布后被替换，尺寸不匹配的检测框不能加入当前标签。
-            if (reply.Width != size.Width || reply.Height != size.Height)
+            if (reply.Width <= 0 || reply.Height <= 0 ||
+                (expectedSize is Size size && (reply.Width != size.Width || reply.Height != size.Height)))
                 throw new InvalidDataException("推理图像与画布尺寸不同。请重新打开图像并检查文件。");
-            return await System.Threading.Tasks.Task.Run(() => BuildCandidates(reply.Objects ?? [], size));
+            var candidates = await System.Threading.Tasks.Task.Run(() =>
+                BuildCandidates(reply.Objects ?? [], new Size(reply.Width, reply.Height)));
+            return new(reply.Width, reply.Height, candidates);
         }
         catch (IOException ex) when (_process.HasExited)
         {
@@ -139,9 +154,10 @@ internal sealed class TrainedModel : IDisposable
         return AnnotationGeometry.Move(points, new Vector(), image);
     }
 
-    private async Task<Reply> ReadReply()
+    private async Task<Reply> ReadReply(CancellationToken cancellation = default, IProgress<string>? progress = null)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        timeout.CancelAfter(TimeSpan.FromMinutes(2));
         try
         {
             while (await _process.StandardOutput.ReadLineAsync(timeout.Token) is string line)
@@ -152,6 +168,11 @@ internal sealed class TrainedModel : IDisposable
                     continue;
                 }
                 var reply = JsonSerializer.Deserialize<Reply>(line[Prefix.Length..], Protocol);
+                if (reply?.Stage is string stage)
+                {
+                    progress?.Report(stage);
+                    continue;
+                }
                 if (reply?.Ok == true)
                     return reply;
                 string message = reply?.Error ?? "推理程序返回了无效的结果。";
@@ -164,6 +185,7 @@ internal sealed class TrainedModel : IDisposable
         catch (OperationCanceledException)
         {
             Stop();
+            cancellation.ThrowIfCancellationRequested();
             throw WorkerError("推理进程响应超时。");
         }
     }

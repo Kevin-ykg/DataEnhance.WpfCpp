@@ -29,18 +29,18 @@
 
 ### 训练模型预标注部署
 
-训练模型预标注会发布 Inference/yolo_worker.py，使用选定的 Python 环境中的 Ultralytics、PyTorch 和推理运行时。可以在 build/YoloRuntime/python-path.txt 写入本机 Python 的绝对路径，或运行后在标注页设置。已有兼容的本地 ONNX Runtime 包可暂存于 build/YoloRuntime/python-packages。附带包仅供 Windows x64 的 Python 3.10 使用，用户环境中已有的包优先。TensorRT 依赖安装在相应的 Python 和 CUDA 环境中。 [Ultralytics 推理依赖](https://docs.ultralytics.com/integrations/tensorrt)
+训练模型预标注会发布 Inference/yolo_worker.py，使用选定的 Python 环境中的 Ultralytics、PyTorch 和推理运行时。运行后可在标注页设置 Python，写入 `%LOCALAPPDATA%\DataEnhance\config\python-path.txt`。也可使用 `DATAENHANCE_YOLO_PYTHON` 指定测试或部署所用解释器。build/YoloRuntime/python-path.txt 和发布目录 Inference 下的旧路径仍可作为首次迁移来源。已有兼容的本地 ONNX Runtime 包可暂存于 build/YoloRuntime/python-packages。附带包仅供 Windows x64 的 Python 3.10 使用，用户环境中已有的包优先。TensorRT 依赖安装在相应的 Python 和 CUDA 环境中。 [Ultralytics 推理依赖](https://docs.ultralytics.com/integrations/tensorrt)
 
 ## 查看与编辑真实 XAML 界面
 
-在解决方案资源管理器展开 DataEnhance → MainWindow.xaml，可查看主窗口与六个功能页入口。图像标注布局位于 Annotations/AnnotationEditor.xaml，路径和数字输入的公共组件位于 Controls。可在对应 .xaml.cs 中调试交互。
+在解决方案资源管理器展开 DataEnhance → MainWindow.xaml，可查看主窗口与七个功能页入口。图像标注和划分数据集的布局分别位于 `Annotations/AnnotationEditor.xaml` 和 `Annotations/SplitTrainingDataset.xaml`。五个处理页共用 `Controls/LabelTaskSettings.xaml` 控件定义，各持有一份参数状态。可在对应的 `.xaml.cs` 中调试交互。
 
 ## VS F5 调试管理代码
 
 1. 打开根目录 DataEnhance.sln，不需要先执行 CMake。
 2. 选择 Debug | x64。
 3. 右键 DataEnhance 项目，选择“设为启动项目”。
-4. 在 MainWindow.Batch.cs 的 Run 或 WorkerClient.cs 的 RunAsync 上设置断点，F5 后开始裁切/转换。
+4. 在 `MainWindow.Batch.cs` 的 `Collect` 或 `WorkerClient.cs` 的 `RunAsync` 设置断点，F5 后从目标页选择任务并开始处理。划分或质检可分别断在 `TrainingSplit.Export` 与 `DatasetAudit.Inspect`。
 5. 解决方案自动先生成两个 C++ worker，之后将同配置的 exe、DLL 及存在的 PDB 复制到 WPF 运行目录。
 
 ## C++ 源码断点调试

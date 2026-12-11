@@ -10,23 +10,23 @@ namespace DataEnhance.Annotations;
 
 public partial class AnnotationEditor : UserControl
 {
-    private sealed record ImageLoad(BitmapSource? Photo, YoloAnnotationFile? Labels, string? Error);
+    private sealed record ImageLoad(BitmapSource? Photo, YoloAnnotationFile? Labels, string? Error, BatchImageStamp? Stamp = null);
     private sealed record Category(int Id, string Name)
     {
         public string Caption => $"{Id} · {Name}";
     }
     private sealed record ObjectRow(string Caption, Brush Swatch);
+    private sealed record EditState(AnnotationShape[] Shapes, ModelCandidate[]? Candidates, int CandidateRound);
 
-    private AnnotationOptions _defaults = new("", "", "", AnnotationTask.Det, true, false, false);
     private AnnotationDataset? _dataset;
     private ImageLoad? _image;
     private AnnotationFileSnapshot? _snapshot;
     private AnnotationShape[] _shapes = [], _saved = [];
-    private readonly List<AnnotationShape[]> _undo = new();
-    private readonly Stack<AnnotationShape[]> _redo = new();
+    private readonly List<EditState> _undo = new();
+    private readonly Stack<EditState> _redo = new();
     private int _imageIndex = -1, _selected = -1, _classId;
     private bool _loading, _synchronizing, _useAngles;
-    private bool Dirty => !ReferenceEquals(_shapes, _saved);
+    private bool Dirty => !ReferenceEquals(_shapes, _saved) && (_shapes.Length != 0 || _saved.Length != 0);
     private bool CanEdit => !_loading && _snapshot != null;
     private Size ImageSize => new(_image!.Photo!.PixelWidth, _image.Photo.PixelHeight);
 
@@ -39,12 +39,15 @@ public partial class AnnotationEditor : UserControl
         Surface.ZoomChanged += zoom => ZoomValue.Text = $"缩放 {zoom:P0}";
         Surface.PointerChanged += OnPointer;
         Surface.AcceptProposal += AcceptSmartLabel;
+        Surface.RefinePrompt += AddSmartPrompt;
         Surface.AcceptModelCandidate += AcceptModelCandidate;
         _smart.ProposalChanged += points =>
         {
             Surface.SetProposal(points);
+            UpdateSmartPromptActions();
             if (points != null)
-                ShowNote("已生成候选轮廓，单击采纳为当前类别。");
+                ShowNote(MultiPromptActive ? "已生成候选轮廓，可继续补点或按 Enter 采纳。" :
+                    "已生成候选轮廓，单击采纳为当前类别。");
             else if (_tool == AnnotationTool.Smart && CanEdit)
                 ShowModeHint();
         };
@@ -52,40 +55,55 @@ public partial class AnnotationEditor : UserControl
         _smart.Failed += error => ShowNote("预标注失败 · " + error, true);
         Unloaded += (_, _) =>
         {
-            _smart.Reset();
-            ClearModelCandidates();
+            ResetSmartPrompts();
+            _predictionRevision++;
+            _predictNext = false;
             UpdateButtons();
         };
         UpdateButtons();
     }
 
-    internal void SetTaskDefaults(int index, bool degrees, bool angles)
-    {
-        _defaults = _defaults with { Task = (AnnotationTask)Math.Max(0, index), Degrees = degrees, AngleOutput = angles };
-    }
-
     private async void Open_Click(object sender, RoutedEventArgs e)
     {
-        var dialog = new OpenAnnotationDataset(_dataset?.Options ?? _defaults) { Owner = Window.GetWindow(this) };
+        var dialog = new OpenAnnotationDataset(_dataset?.Options ?? AnnotationOptions.Default) { Owner = Window.GetWindow(this) };
         if (dialog.ShowDialog() != true || dialog.Options is not AnnotationOptions options || !ConfirmLeave())
             return;
 
+        _modelLoad?.Cancel();
+        CancelPhotoPrefetch();
         SetLoading(true, "正在扫描图像和读取标签…");
         bool opened = false;
         try
         {
-            var (dataset, image) = await Task.Run(() =>
+            var (dataset, image, store, headers, cacheError) = await Task.Run(() =>
             {
                 var next = AnnotationDataset.Open(options);
-                return (next, ReadImage(next, 0));
+                var first = ReadImage(next, 0);
+                try
+                {
+                    var cache = new BatchPredictionStore(next);
+                    return (next, first, cache, cache.ReadHeaders(), (string?)null);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+                {
+                    return (next, first, (BatchPredictionStore?)null, new BatchReviewHeader?[next.Images.Length], ex.Message);
+                }
             });
+            _imageInspection?.Cancel();
+            _imageInspection = null;
+            _inspectedDataset = null;
             _dataset = dataset;
+            _batchStore = store;
+            SetBatchHeaders(headers);
             _copied = null;
             _classId = dataset.ClassNames.Keys.Order().FirstOrDefault(image.Labels?.Shapes.FirstOrDefault()?.ClassId ?? 0);
             _synchronizing = true;
             ImageList.ItemsSource = dataset.Images;
             _synchronizing = false;
             SetImage(0, image);
+            if (cacheError != null)
+                ShowNote("数据已打开，待审缓存无法读取 · " + cacheError, true);
+            StartImageInspection();
             opened = true;
         }
         catch (Exception ex)
@@ -97,28 +115,29 @@ public partial class AnnotationEditor : UserControl
             SetLoading(false);
         }
         if (opened)
+        {
+            ActiveDatasetChanged?.Invoke();
+            PrefetchAdjacent(1);
             StartAutomaticPrediction();
+        }
     }
 
     /// <summary>按原始像素和方向解码。完成后释放图像文件，标签解析失败时仍可查看图像。</summary>
-    private static ImageLoad ReadImage(AnnotationDataset dataset, int index)
+    private static ImageLoad ReadImage(AnnotationDataset dataset, int index) => ReadImageWithPhoto(dataset, index, null);
+
+    private static ImageLoad ReadImageWithPhoto(AnnotationDataset dataset, int index, PrefetchedPhoto? prefetched)
     {
         BitmapSource? photo = null;
         var file = dataset.Images[index];
         try
         {
-            using (var stream = File.OpenRead(file.Path))
-            {
-                var bitmap = new BitmapImage();
-                bitmap.BeginInit();
-                bitmap.CacheOption = BitmapCacheOption.OnLoad;
-                bitmap.StreamSource = stream;
-                bitmap.EndInit();
-                bitmap.Freeze();
-                photo = bitmap;
-            }
+            var stamp = BatchImageStamp.Read(file.Path);
+            photo = prefetched != null && prefetched.Stamp == stamp
+                ? prefetched.Photo : DecodePhoto(file.Path);
+            if (BatchImageStamp.Read(file.Path) != stamp)
+                throw new IOException("读取期间图像已修改，请重新打开。");
             var labels = YoloAnnotationFile.Read(file.Label, new Size(photo.PixelWidth, photo.PixelHeight), dataset.Options);
-            return new(photo, labels, null);
+            return new(photo, labels, null, stamp);
         }
         catch (Exception ex)
         {
@@ -129,7 +148,15 @@ public partial class AnnotationEditor : UserControl
 
     private async Task Navigate(int index)
     {
-        if (_dataset == null || _loading || index < 0 || index >= _dataset.Images.Length || index == _imageIndex)
+        if (_dataset == null || index < 0 || index >= _dataset.Images.Length)
+            return;
+        if (_navigationIndex >= 0)
+        {
+            _navigationIndex = index;
+            UpdateButtons();
+            return;
+        }
+        if (_loading || index == _imageIndex)
             return;
         if (!ConfirmLeave())
         {
@@ -137,16 +164,39 @@ public partial class AnnotationEditor : UserControl
             return;
         }
         var dataset = _dataset;
+        _navigationIndex = index;
         SetLoading(true, "正在读取图像…");
+        int direction = 0;
         try
         {
-            SetImage(index, await Task.Run(() => ReadImage(dataset, index)));
+            while (_navigationIndex != _imageIndex)
+            {
+                int target = _navigationIndex;
+                var pending = _prefetch;
+                var photo = pending != null && ReferenceEquals(pending.Dataset, dataset) && pending.Index == target
+                    ? await pending.Work : null;
+                if (_navigationIndex != target)
+                    continue;
+                CancelPhotoPrefetch();
+                var image = await Task.Run(() => ReadImageWithPhoto(dataset, target, photo));
+                if (_navigationIndex == target)
+                {
+                    direction = Math.Sign(target - _imageIndex);
+                    SetImage(target, image);
+                }
+            }
         }
         finally
         {
+            _navigationIndex = -1;
+            SyncImageSelection();
             SetLoading(false);
         }
-        StartAutomaticPrediction();
+        if (direction != 0)
+        {
+            PrefetchAdjacent(direction);
+            StartAutomaticPrediction();
+        }
     }
 
     private void SetImage(int index, ImageLoad image)
@@ -158,19 +208,20 @@ public partial class AnnotationEditor : UserControl
         _selected = -1;
         _undo.Clear();
         _redo.Clear();
+        ClearBatchReview();
         ClearModelCandidates();
         var options = _dataset!.Options;
         // 既有文件为单一旋转框编码时，沿用该编码添加对象。
         _useAngles = options.Task == AnnotationTask.Obb &&
             (_shapes.Length > 0 && _shapes.All(s => s.AngleFormat == _shapes[0].AngleFormat)
                 ? _shapes[0].AngleFormat : options.AngleOutput);
-        if (image.Labels != null)
-            _dataset.Images[index].SetHasLabel(_snapshot!.Text != null);
+        bool stateChanged = _dataset.Images[index].SetState(GetImageState(image.Labels, image.Error != null));
         Surface.SetPhoto(image.Photo, options.Task, _snapshot != null);
         if ((_snapshot == null && _tool is AnnotationTool.Draw or AnnotationTool.Smart or AnnotationTool.Model) ||
             (_tool == AnnotationTool.Model && _trainedModel?.Task != options.Task))
             _tool = AnnotationTool.Select;
         Surface.SetTool(_tool);
+        LoadBatchReview();
         CanvasPlaceholder.Visibility = image.Photo == null ? Visibility.Visible : Visibility.Collapsed;
         CanvasPlaceholder.Text = "图像无法打开";
         if (image.Photo == null)
@@ -191,35 +242,43 @@ public partial class AnnotationEditor : UserControl
         };
         DrawIcon.Data = (Geometry)FindResource(icon);
         DrawTool.ToolTip = hint;
-        SyncImageSelection();
+        RefreshImageFilter(updateButtons: false, refreshExisting: stateChanged);
         RefreshOverlay();
         if (image.Error is string error)
             ShowNote(error, true);
+        else if (_dataset.Images[index].BatchReview is { State: BatchReviewState.Failed, Error: string failure })
+            ShowNote("批量预标注失败 · " + failure, true);
         else
             ShowModeHint();
     }
 
     private void SyncImageSelection()
     {
+        bool synchronizing = _synchronizing;
         _synchronizing = true;
-        ImageList.SelectedIndex = _imageIndex;
-        if (ImageList.SelectedItem != null)
-            ImageList.ScrollIntoView(ImageList.SelectedItem);
-        _synchronizing = false;
+        try
+        {
+            ImageList.SelectedItem = _imageIndex >= 0 ? _dataset?.Images[_imageIndex] : null;
+            if (ImageList.SelectedItem != null)
+                ImageList.ScrollIntoView(ImageList.SelectedItem);
+        }
+        finally { _synchronizing = synchronizing; }
     }
 
     private void SetLoading(bool loading, string? message = null)
     {
         _loading = loading;
         if (loading)
-            _smart.Reset();
+            ResetSmartPrompts();
         Surface.IsEnabled = !loading;
         if (message != null)
             ShowNote(message);
         UpdateButtons();
     }
 
-    private bool SaveCurrent()
+    private bool SaveCurrent() => PersistCurrent(markNegative: false);
+
+    private bool PersistCurrent(bool markNegative)
     {
         if (!CanEdit)
             return false;
@@ -228,13 +287,42 @@ public partial class AnnotationEditor : UserControl
             ShowNote("请先完成当前轮廓，或按 Esc 放弃草稿。", true);
             return false;
         }
+        if (_shapes.Length == 0 && !markNegative)
+        {
+            ShowNote("请使用「标记负样本」确认当前图像没有对象。");
+            return false;
+        }
+        if (BatchReviewIncomplete)
+        {
+            ShowNote("请完成当前图像的候选复核后再保存。");
+            return false;
+        }
         try
         {
-            if (Dirty || _snapshot!.Text == null)
-                _snapshot = _snapshot!.Save(YoloAnnotationFile.Serialize(_shapes, ImageSize, _dataset!.Options));
-            _saved = _shapes;
-            _dataset!.Images[_imageIndex].SetHasLabel(true);
-            ShowNote(_shapes.Length == 0 ? "已保存空标签 · 当前图像已标记为负样本。" : "已保存到 " + _snapshot!.Path);
+            string? classError = null;
+            SaveBatchDecisions(() =>
+            {
+                if (Dirty || _snapshot!.Text == null)
+                    _snapshot = _snapshot!.Save(YoloAnnotationFile.Serialize(_shapes, ImageSize, _dataset!.Options));
+                _saved = _shapes;
+                _dataset!.Images[_imageIndex].SetState(_shapes.Length == 0 ? AnnotationImageState.Negative : AnnotationImageState.Labeled);
+                if (_batchClassNames.Count > 0)
+                {
+                    try { _dataset.SaveMissingClassNames(BatchClassNamesToSave()); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+                    {
+                        classError = ex.Message;
+                    }
+                }
+            });
+            RefreshImageFilter(updateButtons: false);
+            if (_batchClassNames.Count > 0 && classError == null)
+            {
+                _batchClassNames.Clear();
+                RefreshOverlay();
+            }
+            string note = _shapes.Length == 0 ? "已保存空标签 · 当前图像已标记为负样本。" : "已保存到 " + _snapshot!.Path;
+            ShowNote(classError == null ? note : $"{note}\n类别名称保存失败 · {classError}", classError != null);
             UpdateButtons();
             return true;
         }
@@ -260,25 +348,32 @@ public partial class AnnotationEditor : UserControl
             ShowModeHint();
         }
         bool autosave = AutoSave.IsChecked == true;
-        if (!Dirty && !(autosave && _snapshot is { Text: null }))
-            return true;
-        if (!autosave)
+        if (!Dirty)
+            return SaveBatchDecisionsForLeave();
+        if (BatchReviewIncomplete)
+            return MessageBox.Show(owner, "当前图像还有候选待复核。放弃本图尚未保存的更改并离开？",
+                "复核尚未完成", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes;
+        bool markNegative = _shapes.Length == 0;
+        if (!autosave || markNegative)
         {
-            var choice = MessageBox.Show(owner, "当前图像的标注已修改。保存后继续？\n选择“否”将放弃本次修改。",
+            string message = markNegative
+                ? "已删除全部对象。将当前图像标记为负样本后继续？\n选择“否”将放弃本次修改。"
+                : "当前图像的标注已修改。保存后继续？\n选择“否”将放弃本次修改。";
+            var choice = MessageBox.Show(owner, message,
                                          "保存图像标注", MessageBoxButton.YesNoCancel, MessageBoxImage.Question,
-                                         MessageBoxResult.Yes);
+                                         markNegative ? MessageBoxResult.Cancel : MessageBoxResult.Yes);
             if (choice == MessageBoxResult.No)
                 return true;
             if (choice != MessageBoxResult.Yes)
                 return false;
         }
-        bool saved = SaveCurrent();
+        bool saved = PersistCurrent(markNegative);
         if (!saved)
             MessageBox.Show(owner, Notice.Text, "保存图像标注", MessageBoxButton.OK, MessageBoxImage.Warning);
         return saved;
     }
 
-    internal bool ConfirmTabDeparture() => AutoSave.IsChecked != true || ConfirmLeave();
+    internal bool ConfirmTabDeparture() => BatchReviewIncomplete || AutoSave.IsChecked != true || ConfirmLeave();
 
     private void UpdateGeometry(int index, Point[] points)
     {
@@ -297,14 +392,28 @@ public partial class AnnotationEditor : UserControl
         ShowModeHint();
     }
 
-    private void Commit(AnnotationShape[] shapes, int selection)
+    private void Commit(AnnotationShape[] shapes, int selection, ModelCandidate[]? remaining = null)
     {
-        _undo.Add(_shapes);
+        _undo.Add(new(_shapes, remaining == null ? null : _candidates, _candidateRound));
         if (_undo.Count > 50)
             _undo.RemoveAt(0);
         _redo.Clear();
         _shapes = shapes;
+        if (remaining != null)
+            _candidates = remaining;
         SelectShape(selection, scroll: true, rebuild: true);
+    }
+
+    private EditState RestoreEdit(EditState edit)
+    {
+        // 新一轮推理有自己的候选，撤销旧编辑时只还原同一轮次的候选。
+        bool restoreCandidates = edit.Candidates != null && edit.CandidateRound == _candidateRound;
+        var previous = new EditState(_shapes, restoreCandidates ? _candidates : null, _candidateRound);
+        _shapes = edit.Shapes;
+        if (restoreCandidates)
+            _candidates = edit.Candidates!;
+        SelectShape(_selected, rebuild: true);
+        return previous;
     }
 
     private void SelectShape(int index, bool scroll = false, bool rebuild = false)
@@ -332,20 +441,18 @@ public partial class AnnotationEditor : UserControl
         if (!CanEdit || Surface.RemoveDraftPoint() || _undo.Count == 0)
             return;
         Surface.CancelDraft();
-        _redo.Push(_shapes);
-        _shapes = _undo[^1];
+        _redo.Push(RestoreEdit(_undo[^1]));
         _undo.RemoveAt(_undo.Count - 1);
-        SelectShape(_selected, rebuild: true);
+        UpdateButtons();
         ShowModeHint();
     }
 
     private void Redo()
     {
-        if (!CanEdit || Surface.HasDraft || !_redo.TryPop(out var shapes))
+        if (!CanEdit || Surface.HasDraft || !_redo.TryPop(out var edit))
             return;
-        _undo.Add(_shapes);
-        _shapes = shapes;
-        SelectShape(_selected, rebuild: true);
+        _undo.Add(RestoreEdit(edit));
+        UpdateButtons();
         ShowModeHint();
     }
 
@@ -362,7 +469,7 @@ public partial class AnnotationEditor : UserControl
     {
         var classes = _dataset!.ClassNames;
         string NameOf(int id) => classes.TryGetValue(id, out string? name) && !string.IsNullOrWhiteSpace(name)
-            ? name : "未命名";
+            ? name : _batchClassNames.GetValueOrDefault(id, "未命名");
         _synchronizing = true;
         var ids = classes.Keys.Concat(_shapes.Select(s => s.ClassId)).Append(_classId).Distinct().Order();
         CategoryList.ItemsSource = ids.Select(id => new Category(id, NameOf(id))).ToArray();
@@ -373,14 +480,19 @@ public partial class AnnotationEditor : UserControl
         ShapeList.SelectedIndex = _selected;
         _synchronizing = false;
         Surface.SetOverlay(_shapes, _selected, classes, _classId);
+        RefreshCandidateList();
         UpdateButtons();
     }
 
     private void UpdateButtons()
     {
         OpenData.IsEnabled = !_loading;
-        SaveLabels.IsEnabled = CanEdit && (Dirty || _snapshot!.Text == null);
+        SaveLabels.IsEnabled = CanEdit && Dirty && _shapes.Length > 0 && !BatchReviewIncomplete;
+        MarkNegative.IsEnabled = CanEdit && _shapes.Length == 0 &&
+            !BatchReviewIncomplete &&
+            (_snapshot!.Text == null || _saved.Length > 0);
         ExportLabels.IsEnabled = !_loading && _dataset != null;
+        AuditData.IsEnabled = !_loading;
         UpdateToolbar();
         UndoEdit.IsEnabled = CanEdit && _undo.Count > 0;
         RedoEdit.IsEnabled = CanEdit && _redo.Count > 0;
@@ -388,16 +500,18 @@ public partial class AnnotationEditor : UserControl
         ApplyCategory.IsEnabled = CanEdit && _selected >= 0 && _shapes[_selected].ClassId != _classId;
         CategoryList.IsEnabled = ClassForm.IsEnabled = _dataset != null && !_loading;
         ShapeList.IsEnabled = CanEdit;
-        ImageList.IsEnabled = !_loading;
-        PreviousImage.IsEnabled = !_loading && _imageIndex > 0;
-        NextImage.IsEnabled = !_loading && _dataset != null && _imageIndex + 1 < _dataset.Images.Length;
-        ObjectHeading.Text = $"对象 · {_shapes.Length}";
+        bool canNavigate = !_loading || _navigationIndex >= 0;
+        ImageList.IsEnabled = canNavigate;
+        PreviousImage.IsEnabled = canNavigate && FindAdjacentImage(-1) >= 0;
+        NextImage.IsEnabled = canNavigate && FindAdjacentImage(1) >= 0;
+        ObjectHeading.Text = $"已标对象 · {_shapes.Length}";
         if (_dataset == null)
             return;
-        ImageHeading.Text = $"图像 · {_dataset.Images.Length}";
+        ImageHeading.Text = _imageInspection != null && ImageFilter.SelectedIndex > 0
+            ? "正在检查图像…" : $"图像 · {ImageList.Items.Count}/{_dataset.Images.Length}";
         var file = _dataset.Images[_imageIndex];
         string dimensions = _image?.Photo is BitmapSource bitmap ? $"  ·  {bitmap.PixelWidth} × {bitmap.PixelHeight}" : "";
-        string state = _snapshot == null ? "只读" : Dirty ? "未保存" : _snapshot.Text == null ? "无标签" : "已保存";
+        string state = _snapshot == null ? "只读" : Dirty ? "未保存" : file.Status;
         FileStatus.Text = $"{_imageIndex + 1}/{_dataset.Images.Length}  ·  {file.Name}{dimensions}  ·  {state}";
         FileStatus.ToolTip = $"{file.Path}\n{file.Label}";
     }
@@ -418,7 +532,9 @@ public partial class AnnotationEditor : UserControl
                 _ => "依次单击同一条边的两个端点，再单击确定对边的位置"
             },
             AnnotationTool.Pan => "按住左键拖动画布",
+            AnnotationTool.Smart when MultiPromptActive => "左键加前景点 · 右键加背景点 · Backspace 撤回 · Enter 采纳",
             AnnotationTool.Smart => "悬停显示候选轮廓，单击采纳为当前类别",
+            AnnotationTool.Model when _batchReview != null => "批量候选 · Enter 采纳 · Delete 拒绝 · 完成后保存并前往下一张",
             AnnotationTool.Model => "单击训练模型的虚线候选，或选择「全部采纳」",
             _ => "单击选中对象，拖动对象或控制点"
         };
@@ -433,8 +549,8 @@ public partial class AnnotationEditor : UserControl
 
     private async void Image_Changed(object sender, SelectionChangedEventArgs e)
     {
-        if (!_synchronizing)
-            await Navigate(ImageList.SelectedIndex);
+        if (!_synchronizing && ImageList.SelectedItem is AnnotationImage image)
+            await Navigate(image.Index);
     }
 
     private void Shape_Changed(object sender, SelectionChangedEventArgs e)
@@ -452,6 +568,7 @@ public partial class AnnotationEditor : UserControl
             return;
         _classId = id;
         Surface.SetOverlay(_shapes, _selected, _dataset.ClassNames, _classId);
+        RefreshCandidateList();
         UpdateButtons();
     }
 
@@ -494,6 +611,13 @@ public partial class AnnotationEditor : UserControl
 
     private async void Editor_KeyDown(object sender, KeyEventArgs e)
     {
+        if (_navigationIndex >= 0 && e.OriginalSource is not TextBox &&
+            Keyboard.Modifiers == ModifierKeys.None && e.Key is Key.A or Key.D)
+        {
+            e.Handled = true;
+            await Navigate(FindAdjacentImage(e.Key == Key.A ? -1 : 1));
+            return;
+        }
         if (_loading || e.OriginalSource is TextBox || CategoryList.IsDropDownOpen)
             return;
         var modifiers = Keyboard.Modifiers;
@@ -506,6 +630,7 @@ public partial class AnnotationEditor : UserControl
                 case Key.C: CopySelected(); break;
                 case Key.X: CutSelected(); break;
                 case Key.V: PasteCopied(); break;
+                case Key.Z when MultiPromptActive && _smartPrompts.Count > 0: UndoPrompt(); break;
                 case Key.Z: Undo(); break;
                 case Key.Y: Redo(); break;
                 default: return;
@@ -514,12 +639,22 @@ public partial class AnnotationEditor : UserControl
         }
         else if (modifiers == ModifierKeys.None)
         {
+            if (_tool == AnnotationTool.Model && ObjectTabs.SelectedItem == CandidatesTab &&
+                CandidateList.SelectedIndex >= 0 && (e.Key == Key.Enter || e.Key == Key.Delete))
+            {
+                if (e.Key == Key.Enter)
+                    AcceptModelCandidate(CandidateList.SelectedIndex);
+                else
+                    RejectSelectedCandidate();
+                e.Handled = true;
+                return;
+            }
             switch (e.Key)
             {
                 case Key.A:
                 case Key.D:
                     e.Handled = true;
-                    await Navigate(_imageIndex + (e.Key == Key.A ? -1 : 1));
+                    await Navigate(FindAdjacentImage(e.Key == Key.A ? -1 : 1));
                     return;
                 case Key.F: Surface.Fit(); break;
                 case Key.V: SetTool(AnnotationTool.Select); break;
@@ -539,14 +674,17 @@ public partial class AnnotationEditor : UserControl
                     await ActivateDetector();
                     return;
                 case Key.Escape when _tool == AnnotationTool.Model:
-                    ClearModelCandidates();
+                    if (_batchReview == null)
+                        ClearModelCandidates();
                     UpdateButtons();
                     ShowModeHint();
                     break;
                 case Key.Escape when _tool == AnnotationTool.Smart:
-                    _smart.Reset();
+                    ResetSmartPrompts();
                     ShowModeHint();
                     break;
+                case Key.Enter when MultiPromptActive: AcceptRefinedPrompt(); break;
+                case Key.Back when MultiPromptActive: UndoPrompt(); break;
                 case Key.Delete: DeleteSelected(); break;
                 case Key.Escape when Surface.CancelDraft(): ShowModeHint(); break;
                 case Key.Enter when Surface.FinishPolygon(): break;
@@ -557,9 +695,10 @@ public partial class AnnotationEditor : UserControl
         }
     }
 
-    private async void Previous_Click(object sender, RoutedEventArgs e) => await Navigate(_imageIndex - 1);
-    private async void Next_Click(object sender, RoutedEventArgs e) => await Navigate(_imageIndex + 1);
+    private async void Previous_Click(object sender, RoutedEventArgs e) => await Navigate(FindAdjacentImage(-1));
+    private async void Next_Click(object sender, RoutedEventArgs e) => await Navigate(FindAdjacentImage(1));
     private void Save_Click(object sender, RoutedEventArgs e) => SaveCurrent();
+    private void MarkNegative_Click(object sender, RoutedEventArgs e) => PersistCurrent(markNegative: true);
     private void Undo_Click(object sender, RoutedEventArgs e) => Undo();
     private void Redo_Click(object sender, RoutedEventArgs e) => Redo();
     private void Delete_Click(object sender, RoutedEventArgs e) => DeleteSelected();

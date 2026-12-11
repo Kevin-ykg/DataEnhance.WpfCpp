@@ -14,11 +14,17 @@ public sealed partial class MainWindow
         public readonly List<UIElement> Inputs = new();
         public readonly Dictionary<string, TextBox> Fields = new();
         public readonly Dictionary<string, CheckBox> Checks = new();
-        public readonly Dictionary<string, (double Min, double Max, bool Int)> Rules = new();
+        public readonly Dictionary<string, (string Title, double Min, double Max, bool Int)> Rules = new();
+        // 每个处理页注册自己的选项。收集参数、查找结果和重试都使用同一个页实例。
+        public LabelTaskSettings TaskSettings = null!;
+        public string TaskName => TaskSettings.Task.ToString();
         // Det、Seg、Obb 分别记录执行状态。重载路径会清除该页所有任务类型的记录。
         public readonly HashSet<string> ExecutedTasks = new(StringComparer.Ordinal);
         public Button? StartButton;
+        public Button? TrialButton, ResultsButton, RetryButton, UseDatasetButton;
         public TextBox? ExecutionStatus;
+        public readonly Dictionary<string, BatchReport> Reports = new(StringComparer.Ordinal);
+        public readonly Dictionary<string, RetryBatch> Retry = new(StringComparer.Ordinal);
     }
 
     /// <summary>从 XAML 的 Tag 注册表单字段。字段名直接对应 worker 参数，卡片和容器仅影响布局。</summary>
@@ -31,14 +37,36 @@ public sealed partial class MainWindow
             var page = new Page();
             _pages.Add(key, page);
             Visit((DependencyObject)tab.Content, page, key);
+            if (page.TaskSettings == null)
+                throw new InvalidOperationException($"处理页 {key} 缺少任务类型控件。");
             if (page.StartButton != null)
                 page.StartButton.Click += async (_, _) => await Run(page, key);
+            if (page.TrialButton != null)
+                page.TrialButton.Click += async (_, _) => await RunBatch(page, key, BatchMode.Trial);
+            if (page.ResultsButton != null)
+                page.ResultsButton.Click += (_, _) => ShowBatchReport(page.Reports[page.TaskName]);
+            if (page.RetryButton != null)
+                page.RetryButton.Click += async (_, _) => await RetryBatchFailures(page, key);
+            if (page.UseDatasetButton != null)
+                page.UseDatasetButton.Click += (_, _) => UseAnnotationDataset(page, key);
         }
         RefreshAllActions();
     }
 
     private void Visit(DependencyObject node, Page page, string op)
     {
+        if (node is LabelTaskSettings settings)
+        {
+            page.TaskSettings = settings;
+            page.Inputs.Add(settings);
+            settings.Changed += () =>
+            {
+                if (op == "preview")
+                    ClearPreview("标注设置已更改，请重新加载数据");
+                RefreshAction(page);
+            };
+            return;
+        }
         if (node is PathField path)
         {
             string pathKey = (string)path.Tag;
@@ -60,7 +88,7 @@ public sealed partial class MainWindow
             string key = (string)number.Tag;
             page.Inputs.Add(number);
             page.Fields.Add(key, number.Editor);
-            page.Rules.Add(key, (number.Minimum, number.Maximum, number.Whole));
+            page.Rules.Add(key, (number.Title, number.Minimum, number.Maximum, number.Whole));
             return;
         }
         if (node is CheckBox check && check.Tag is string checkKey)
@@ -70,6 +98,16 @@ public sealed partial class MainWindow
         }
         else if (node is Button button && Equals(button.Tag, "start"))
             page.StartButton = button;
+        else if (node is Button action)
+        {
+            switch (action.Tag)
+            {
+                case "trial": page.TrialButton = action; break;
+                case "results": page.ResultsButton = action; break;
+                case "retry": page.RetryButton = action; break;
+                case "useDataset": page.UseDatasetButton = action; break;
+            }
+        }
         else if (node is TextBox text && Equals(text.Tag, "executionStatus"))
             page.ExecutionStatus = text;
 
@@ -119,26 +157,49 @@ public sealed partial class MainWindow
     {
         if (page.StartButton == null)
             return;
-        bool executed = page.ExecutedTasks.Contains(TaskName);
-        page.StartButton.IsEnabled = !executed && !_busy && !_previewBusy && !_checkingHalcon;
+        string task = page.TaskName;
+        bool executed = page.TrialButton == null && page.ExecutedTasks.Contains(task);
+        bool idle = CanStartOperation;
+        page.StartButton.IsEnabled = !executed && idle;
         page.StartButton.ToolTip = _busy ? "已有任务在执行，请等待完成或停止后再启动。" :
             executed ? "已执行过。重新选择或修改路径后才能再次执行。" : null;
         if (page.ExecutionStatus != null)
         {
             bool running = _busy && ReferenceEquals(page, _activePage);
-            page.ExecutionStatus.Text = running ? "任务执行中 · 参数已锁定，可切换其他页面查看" :
-                executed ? "已执行 · 重新选择或修改文件路径后可再次执行" : "";
-            page.ExecutionStatus.Visibility = (running || executed) ? Visibility.Visible : Visibility.Collapsed;
+            string summary = page.Reports.TryGetValue(task, out var report) ? report.Summary : "";
+            page.ExecutionStatus.Text = running ? "任务执行中 · 参数已锁定" :
+                executed ? "已执行 · 重新选择或修改文件路径后可再次执行" : summary;
+            page.ExecutionStatus.Visibility = page.ExecutionStatus.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         }
+        if (page.TrialButton != null)
+        {
+            page.TrialButton.IsEnabled = idle;
+            page.ResultsButton!.IsEnabled = idle && page.Reports.ContainsKey(task);
+            page.RetryButton!.IsEnabled = idle && page.Retry.TryGetValue(task, out var retry) && retry.Failures.Count > 0;
+            page.UseDatasetButton!.IsEnabled = idle && _annotationEditor.ActiveDataset != null;
+            page.UseDatasetButton.ToolTip = "带入当前标注的目录和任务类型。单张图像使用所在目录。";
+        }
+    }
+
+    private void UseAnnotationDataset(Page page, string op)
+    {
+        if (_annotationEditor.ActiveDataset is not { } current)
+            return;
+        var options = current.Options;
+        page.TaskSettings.SetOptions(options);
+        page.Fields["images"].Text = Directory.Exists(options.Source)
+            ? options.Source : Path.GetDirectoryName(options.Source)!;
+        page.Fields["labels"].Text = current.Labels;
+        page.Checks["recursive"].IsChecked = options.Recursive && Directory.Exists(options.Source);
+        TryAutoOutputs(page, op);
     }
 
     // 同时考虑批处理和预览的状态，避免一方结束时解锁另一方正在使用的输入。
     private void UpdateInteractionState()
     {
         _tabs.IsEnabled = CanBrowseDuringBatch;
-        _annotationTab.IsEnabled = !_busy;
-        _task.IsEnabled = !_busy && !_previewBusy;
-        _obb.IsEnabled = !_busy && !_previewBusy;
+        _annotationTab.IsEnabled = !_busy && !_splitPage.IsRunning;
+        _splitPage.SetAvailable(!_busy && !_previewBusy && !_checkingHalcon);
         _cancel.IsEnabled = _busy && !_stopping;
         foreach (var (key, page) in _pages)
         {
@@ -147,6 +208,7 @@ public sealed partial class MainWindow
             foreach (UIElement input in page.Inputs)
                 input.IsEnabled = !locked;
         }
+        UpdateWorkspaceLayout();
         RefreshAllActions();
     }
 

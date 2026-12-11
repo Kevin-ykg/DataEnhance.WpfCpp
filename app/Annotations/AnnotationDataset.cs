@@ -6,23 +6,67 @@ using System.Text.Json.Nodes;
 namespace DataEnhance.Annotations;
 
 internal sealed record AnnotationOptions(string Source, string Labels, string Classes, AnnotationTask Task,
-                                         bool Recursive, bool Degrees, bool AngleOutput);
-
-internal sealed class AnnotationImage(string path, string label, string name) : INotifyPropertyChanged
+                                         bool Recursive, bool Degrees, bool AngleOutput)
 {
-    private bool _hasLabel = File.Exists(label);
+    internal static AnnotationOptions Default { get; } = new("", "", "", AnnotationTask.Det, true, false, false);
+}
+internal sealed record AnnotationInputs(string Root, string Labels, AnnotationImage[] Images);
+internal sealed class AnnotationClassFileException(string path, string message, Exception? inner = null)
+    : IOException(message, inner)
+{
+    internal string FilePath { get; } = path;
+}
 
+internal enum AnnotationImageState { Unlabeled, Unchecked, Labeled, Negative, Error }
+
+internal sealed class AnnotationImage(string path, string label, string name, int index) : INotifyPropertyChanged
+{
     internal string Path { get; } = path;
     internal string Label { get; } = label;
-    internal bool HasLabel => _hasLabel;
+    internal int Index { get; } = index;
+    internal int Revision { get; private set; }
+    internal AnnotationImageState State { get; private set; } =
+        File.Exists(label) ? AnnotationImageState.Unchecked : AnnotationImageState.Unlabeled;
+    internal BatchReviewHeader? BatchReview { get; private set; }
     public string Name { get; } = name;
-    public string Status => _hasLabel ? "有标签" : "无标签";
-    public event PropertyChangedEventHandler? PropertyChanged;
-
-    internal void SetHasLabel(bool value)
+    public string Status => State switch
     {
-        _hasLabel = value;
+        AnnotationImageState.Unlabeled => "未标注",
+        AnnotationImageState.Unchecked => "有标签",
+        AnnotationImageState.Labeled => "已标注",
+        AnnotationImageState.Negative => "负样本",
+        _ => "异常"
+    };
+    public event PropertyChangedEventHandler? PropertyChanged;
+    public string ReviewStatus => BatchReview?.State switch
+    {
+        BatchReviewState.Pending => $"待审 {BatchReview.Count}",
+        BatchReviewState.Reviewed => "已复核",
+        BatchReviewState.Empty => "无候选",
+        BatchReviewState.Failed => "预标注失败",
+        _ => ""
+    };
+    public string ReviewToolTip => BatchReview is { } review
+        ? review.Error ?? $"{review.ModelName} · 置信度 {review.Confidence:G}"
+        : "";
+
+    internal void SetBatchReview(BatchReviewHeader? review)
+    {
+        if (Equals(BatchReview, review))
+            return;
+        BatchReview = review;
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ReviewStatus)));
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ReviewToolTip)));
+    }
+
+    internal bool SetState(AnnotationImageState value)
+    {
+        Revision++;
+        if (State == value)
+            return false;
+        State = value;
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Status)));
+        return true;
     }
 }
 
@@ -51,6 +95,17 @@ internal sealed class AnnotationDataset
 
     internal static AnnotationDataset Open(AnnotationOptions options)
     {
+        var input = ReadInputs(options);
+        var labelPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var image in input.Images)
+            if (!labelPaths.Add(image.Label))
+                throw new InvalidDataException($"多张同名图像会使用同一个标签文件：{image.Label}");
+        var (classSnapshot, classes, textClassPath) = ReadClasses(options, input, labelPaths);
+        return new(options, input.Labels, input.Images, classSnapshot, classes, textClassPath);
+    }
+
+    internal static AnnotationInputs ReadInputs(AnnotationOptions options)
+    {
         string source = Path.GetFullPath(options.Source);
         DatasetFiles.RequirePlainPath(source);
         bool isDirectory = Directory.Exists(source);
@@ -67,24 +122,28 @@ internal sealed class AnnotationDataset
         DatasetFiles.RequirePlainPath(labels);
         if (File.Exists(labels))
             throw new IOException("标签目录指向了文件。");
-        var labelPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var images = files.Select(path =>
+        // 图像和标签按相对目录配对，保留 train/val 等层级，避免同名文件在不同子目录间串用。
+        var images = files.Select((path, index) =>
         {
             string relative = Path.GetRelativePath(root, path);
             string label = Path.Combine(labels, Path.ChangeExtension(relative, ".txt"));
-            if (!labelPaths.Add(label))
-                throw new InvalidDataException($"多张同名图像会使用同一个标签文件：{label}");
-            return new AnnotationImage(path, label, relative);
+            return new AnnotationImage(path, label, relative, index);
         }).ToArray();
+        return new(root, labels, images);
+    }
 
+    internal static (AnnotationFileSnapshot Snapshot, Dictionary<int, string> Classes, string? TextClassPath)
+        ReadClasses(AnnotationOptions options, AnnotationInputs input, HashSet<string> labelPaths)
+    {
+        string root = input.Root, labels = input.Labels;
         string? datasetRoot = DatasetRoot(root);
         var directories = new[] { labels, Path.GetDirectoryName(labels), root, Path.GetDirectoryName(root),
                                   datasetRoot }.OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase);
         string classDirectory = options.Labels.Length == 0 ? datasetRoot ?? labels : labels;
         var (classSnapshot, classes, textClassPath) = LoadClasses(options.Classes, classDirectory, directories, labelPaths);
         if (textClassPath != null && labelPaths.Contains(textClassPath))
-            throw new InvalidDataException($"图像标签与类别列表同名：{textClassPath}。请选择不同的标签目录或类别文件。");
-        return new(options, labels, images, classSnapshot, classes, textClassPath);
+            throw new AnnotationClassFileException(textClassPath, $"图像标签与类别列表同名：{textClassPath}。请选择不同的标签目录或类别文件。");
+        return (classSnapshot, classes, textClassPath);
     }
 
     private static DirectoryInfo? ImagesAncestor(string root)
@@ -110,36 +169,45 @@ internal sealed class AnnotationDataset
     {
         if (explicitPath.Length > 0)
         {
-            var source = AnnotationFileSnapshot.Read(Path.GetFullPath(explicitPath));
+            var source = ReadClassFile(Path.GetFullPath(explicitPath));
             if (source.Text == null)
-                throw new FileNotFoundException($"类别文件不存在：{source.Path}");
+                throw new AnnotationClassFileException(source.Path, $"类别文件不存在：{source.Path}");
             return Path.GetExtension(source.Path).ToLowerInvariant() switch
             {
                 ".json" => (source, ReadJsonClasses(source), null),
-                ".txt" => (AnnotationFileSnapshot.Read(Path.Combine(classDirectory, "class_info.json")),
+                ".txt" => (ReadClassFile(Path.Combine(classDirectory, "class_info.json")),
                            ReadTextClasses(source.Text), source.Path),
-                _ => throw new InvalidDataException("类别文件须为 JSON 或 TXT。")
+                _ => throw new AnnotationClassFileException(source.Path, "类别文件须为 JSON 或 TXT。")
             };
         }
 
         string? jsonPath = directories.Select(dir => Path.Combine(dir, "class_info.json")).FirstOrDefault(File.Exists);
         if (jsonPath != null)
         {
-            var source = AnnotationFileSnapshot.Read(jsonPath);
+            var source = ReadClassFile(jsonPath);
             return (source, ReadJsonClasses(source), null);
         }
 
-        var target = AnnotationFileSnapshot.Read(Path.Combine(classDirectory, "class_info.json"));
+        var target = ReadClassFile(Path.Combine(classDirectory, "class_info.json"));
         string? textPath = directories.Select(dir => Path.Combine(dir, "classes.txt"))
             .FirstOrDefault(path => !labelPaths.Contains(path) && File.Exists(path));
         return textPath == null ? (target, [], null) :
-               (target, ReadTextClasses(AnnotationFileSnapshot.Read(textPath).Text ?? ""), textPath);
+               (target, ReadTextClasses(ReadClassFile(textPath).Text ?? ""), textPath);
+    }
+
+    private static AnnotationFileSnapshot ReadClassFile(string path)
+    {
+        try { return AnnotationFileSnapshot.Read(path); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
+        {
+            throw new AnnotationClassFileException(path, $"无法读取类别文件：{path}\n{ex.Message}", ex);
+        }
     }
 
     private static Dictionary<int, string> ReadJsonClasses(AnnotationFileSnapshot snapshot)
     {
         try { return DatasetFiles.ParseClassInfo(snapshot.Text ?? ""); }
-        catch (Exception ex) { throw new InvalidDataException($"类别文件无效：{snapshot.Path}\n{ex.Message}", ex); }
+        catch (Exception ex) { throw new AnnotationClassFileException(snapshot.Path, $"类别文件无效：{snapshot.Path}\n{ex.Message}", ex); }
     }
 
     private static Dictionary<int, string> ReadTextClasses(string text)

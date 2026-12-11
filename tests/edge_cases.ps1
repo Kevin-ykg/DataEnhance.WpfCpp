@@ -1,8 +1,11 @@
+param([string]$AppDirectory)
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
 $run=Join-Path $PSScriptRoot ('edge_'+(Get-Date -Format 'yyyyMMdd_HHmmss_fff'))
 New-Item -ItemType Directory -Path $run | Out-Null
-$worker="$root\release\VisionWorker.exe";$halcon="$root\release\HalconWorker.exe"
+if (!$AppDirectory) { $AppDirectory = Join-Path $root 'release' }
+$AppDirectory = (Resolve-Path -LiteralPath $AppDirectory).Path
+$worker="$AppDirectory\VisionWorker.exe";$halcon="$AppDirectory\HalconWorker.exe"
 Add-Type -AssemblyName System.Drawing
 function Assert($c,$m){if(!$c){throw "ASSERT: $m"}}
 function Run([string]$exe,[string[]]$a,[bool]$success=$true){$v=& $exe @a 2>&1;$code=$LASTEXITCODE;Add-Content "$run\results.txt" -Value ("$exe $($a -join ' ') [exit $code]"+[Environment]::NewLine+($v -join [Environment]::NewLine)) -Encoding utf8;if(($code-eq0)-ne$success){throw ($v -join ' ')}}
@@ -32,7 +35,7 @@ Run $worker @('task','Obb','op','preview','image',$img,'label',"$run\unordered.t
 Assert (Test-Path "$run\unordered.png") 'unordered OBB vertices accepted'
 $si="$run\smallstride_images";$sl="$run\smallstride_labels";New-Item -ItemType Directory -Path $si,$sl|Out-Null
 Run $worker @('task','Det','op','tile','image',$img,'label',$label,'outImages',$si,'outLabels',$sl,'width','40','height','40','minArea','1')
-Assert ((Get-ChildItem $si -File).Count -eq 6) 'omitted stride defaults to no more than tile size'
+Assert ((Get-ChildItem $si -File -Filter '*.png').Count -eq 6) 'omitted stride defaults to no more than tile size'
 Run $worker @('task','Det','op','preview','image',$img,'label',$label,'preview',"$run\invalid_flag.png",'missingEmpty','oops') $false
 $oi="$run\overlap_images";$ol="$run\overlap_labels";New-Item -ItemType Directory -Path $oi,$ol|Out-Null
 Run $worker @('task','Det','op','tile','image',$img,'label',$label,'outImages',$oi,'outLabels',$ol,'width','40','height','40','overlapX','10','overlapY','10','minArea','1')
@@ -59,6 +62,31 @@ Assert ((Get-Content "$ol\img_x0_y0.txt.partial") -eq 'previous label') 'existin
 $hash=(Get-FileHash "$oi\img_x0_y0.png").Hash
 Run $worker @('task','Det','op','tile','image',$img,'label',$label,'outImages',$oi,'outLabels',$ol,'width','100','height','80','minArea','1') $false
 Assert ((Get-FileHash "$oi\img_x0_y0.png").Hash -eq $hash) 'existing committed image preserved'
+# 图像、标签或来源任一项冲突时，只回收本次文件，保留原来的内容。
+foreach ($collision in 'image','label','origin') {
+    $imagesOut = Join-Path $run "collision_$($collision)_images"
+    $labelsOut = Join-Path $run "collision_$($collision)_labels"
+    $null = New-Item -ItemType Directory -Path $imagesOut,$labelsOut
+    $existing = switch ($collision) {
+        'image' { Join-Path $imagesOut 'img_x0_y0.png' }
+        'label' { Join-Path $labelsOut 'img_x0_y0.txt' }
+        'origin' { Join-Path $imagesOut 'img_x0_y0.png.origin.tsv' }
+    }
+    Set-Content -LiteralPath $existing 'previous item' -Encoding utf8
+    Run $worker @('task','Det','op','tile','image',$img,'label',$label,'outImages',$imagesOut,
+        'outLabels',$labelsOut,'width','100','height','80','minArea','1') $false
+    $left = @(Get-ChildItem -LiteralPath $imagesOut,$labelsOut -File)
+    Assert ($left.Count -eq 1 -and $left[0].FullName -eq $existing -and
+        (Get-Content -LiteralPath $existing) -eq 'previous item') "transaction rollback on $collision collision"
+}
+$deep = Join-Path (Join-Path $run ('工业' * 46)) ('视觉' * 46)
+$imagesOut = Join-Path $deep 'images'
+$labelsOut = Join-Path $deep 'labels'
+$null = New-Item -ItemType Directory -Path $imagesOut,$labelsOut
+Run $worker @('task','Det','op','tile','image',$img,'label',$label,'outImages',$imagesOut,
+    'outLabels',$labelsOut,'width','100','height','80','minArea','1')
+Assert ((Test-Path -LiteralPath (Join-Path $imagesOut 'img_x0_y0.png.origin.tsv')) -and
+    (Test-Path -LiteralPath (Join-Path $labelsOut 'img_x0_y0.txt'))) 'long Unicode output path with provenance'
 # Extreme overlap must be rejected before allocating position arrays or writing files.
 $large="$run\large.png";$b=[Drawing.Bitmap]::new(1100,1100)
 try{$b.Save($large,[Drawing.Imaging.ImageFormat]::Png)}finally{$b.Dispose()}

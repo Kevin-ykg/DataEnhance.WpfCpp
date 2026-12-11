@@ -8,7 +8,7 @@ public partial class OpenAnnotationDataset : Window
 {
     internal AnnotationOptions? Options { get; private set; }
 
-    internal OpenAnnotationDataset(AnnotationOptions defaults)
+    internal OpenAnnotationDataset(AnnotationOptions defaults, bool showOutputFormat = true)
     {
         InitializeComponent();
         SourcePath.Text = defaults.Source;
@@ -18,6 +18,7 @@ public partial class OpenAnnotationDataset : Window
         TaskType.SelectedIndex = (int)defaults.Task;
         AngleUnit.SelectedIndex = defaults.Degrees ? 1 : 0;
         NewObbFormat.SelectedIndex = defaults.AngleOutput ? 1 : 0;
+        NewObbFormatLabel.Visibility = NewObbFormat.Visibility = showOutputFormat ? Visibility.Visible : Visibility.Collapsed;
         UpdateAngleOptions();
         TaskType.SelectionChanged += (_, _) => UpdateAngleOptions();
     }

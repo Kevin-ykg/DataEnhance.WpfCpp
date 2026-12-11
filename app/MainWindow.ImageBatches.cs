@@ -7,27 +7,25 @@ namespace DataEnhance;
 
 public sealed partial class MainWindow
 {
-    private const int ChunkSize = 64;
+    private const int TileChunkSize = 192;
     private sealed record ImageJob(int Id, string Key, string Image, string Label, string OutImages, string OutLabels);
+    private sealed record BatchRunResult(int Ok, int Outputs, List<BatchFailure> Failures, List<TrialSample> Samples,
+                                         HashSet<string> Recovered);
 
     /// <summary>有界分块调度。每条队列同时运行一个 worker，每个 worker 同时解码一张图像。</summary>
-    private async Task<(int Ok, int Bad, int Outputs)> RunImageBatches(Dictionary<string, string> a, List<string> files)
+    private async Task<BatchRunResult> RunImageBatches(Dictionary<string, string> a, BatchInputs inputs, BatchMode mode)
     {
-        bool recursive = a.GetValueOrDefault("recursive") == "1";
-        string Key(string file) => Path.ChangeExtension(Path.GetRelativePath(a["images"], file), null);
-        var duplicates = files.GroupBy(Key, StringComparer.OrdinalIgnoreCase)
-                             .Where(g => g.Count() > 1)
-                             .Select(g => g.Key)
-                             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var stemCounts = files.GroupBy(x => Path.GetFileNameWithoutExtension(x)!, StringComparer.OrdinalIgnoreCase)
-                             .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
-        int next = 0, completed = 0, ok = 0, bad = 0, outputs = 0;
+        var files = inputs.Files;
+        var failures = new List<BatchFailure>();
+        var samples = new List<TrialSample>();
+        var recovered = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int next = 0, completed = 0, ok = 0, outputs = 0;
         int requested = int.Parse(a["workers"], CultureInfo.InvariantCulture);
         int limit = Math.Max(1, Math.Min(requested, Environment.ProcessorCount));
         Append(
             $"并行数：配置 {requested}，实际 {Math.Min(limit,files.Count)}（逻辑处理器 {Environment.ProcessorCount}）。");
         // 小批量也均分给各条队列，避免启动多个 worker 后只让一个处理所有任务。
-        int maxChunk = a["op"] == "augment" ? 32 : ChunkSize;
+        int maxChunk = a["op"] == "augment" ? 32 : TileChunkSize;
         int chunkSize = Math.Clamp((files.Count + limit - 1) / limit, 1, maxChunk);
         var refresh = Stopwatch.StartNew();
         void Report(bool force = false)
@@ -36,58 +34,62 @@ public sealed partial class MainWindow
                 return;
             _progress.Value = completed * 100.0 / files.Count;
             if (!_stopping)
-                _status.Text = $"已处理 {completed}/{files.Count}，成功 {ok}，失败 {bad}";
+                _status.Text = $"已处理 {completed}/{files.Count}，成功 {ok}，失败 {failures.Count}";
             refresh.Restart();
         }
-        void Fail(string key, string reason)
+        void Fail(string image, string key, string reason, int produced = 0)
         {
-            bad++;
+            failures.Add(new(image, key, reason, produced));
             completed++;
-            Append($"失败：{key}：{reason}");
+            Append($"失败：{key}，已输出 {produced} 对：{reason}");
             Report();
         }
 
         async Task Lane()
         {
-            var directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             while (!_stopping && next < files.Count)
             {
                 int begin = next, end = Math.Min(files.Count, next + chunkSize);
                 next = end;
                 var pending = new List<ImageJob>(end - begin);
+                // 每个分块核查目录链一次，每个输入文件本身仍单独检查。
+                var checkedDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                void EnsureOutputDirectory(string path)
+                {
+                    if (checkedDirectories.Contains(path))
+                        return;
+                    DatasetFiles.RequirePlainPath(path, checkedDirectories);
+                    Directory.CreateDirectory(path);
+                    checkedDirectories.Add(path);
+                }
                 for (int i = begin; i < end && !_stopping; i++)
                 {
                     if ((i - begin) % 8 == 0)
                         await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Background);
                     if (_stopping)
                         break;
-                    string img = files[i], key = Key(img);
+                    string img = files[i], relative = Path.GetRelativePath(a["images"], img);
+                    string key = Path.ChangeExtension(relative, null);
                     try
                     {
-                        if (duplicates.Contains(key))
+                        if (inputs.Duplicates.Contains(key))
                             throw new IOException("同路径存在同名不同扩展图像，标签关联不明确");
-                        string relative = Path.GetDirectoryName(Path.GetRelativePath(a["images"], img)) ?? "";
-                        string label = ResolveImageLabel(a, img, stemCounts);
-                        string oi = Path.Combine(a["outImages"], relative), ol = Path.Combine(a["outLabels"], relative);
-                        DatasetFiles.RequirePlainPath(img);
-                        DatasetFiles.RequirePlainPath(label);
-                        DatasetFiles.RequirePlainPath(oi);
-                        DatasetFiles.RequirePlainPath(ol);
-                        if (!directories.Contains(oi))
-                        {
-                            Directory.CreateDirectory(oi);
-                            directories.Add(oi);
-                        }
-                        if (!directories.Contains(ol))
-                        {
-                            Directory.CreateDirectory(ol);
-                            directories.Add(ol);
-                        }
+                        string label = ResolveImageLabel(a, img, inputs.StemCounts);
+                        string folder = Path.GetDirectoryName(relative) ?? "";
+                        if (mode == BatchMode.Trial)
+                            folder = Path.Combine((i + 1).ToString("D2", CultureInfo.InvariantCulture), folder);
+                        string oi = Path.Combine(a["outImages"], folder), ol = Path.Combine(a["outLabels"], folder);
+                        if (mode == BatchMode.Trial)
+                            samples.Add(new(i, relative, img, label, oi, ol));
+                        DatasetFiles.RequirePlainPath(img, checkedDirectories);
+                        DatasetFiles.RequirePlainPath(label, checkedDirectories);
+                        EnsureOutputDirectory(oi);
+                        EnsureOutputDirectory(ol);
                         pending.Add(new ImageJob(i, key, img, label, oi, ol));
                     }
                     catch (Exception e)
                     {
-                        Fail(key, e.Message);
+                        Fail(img, relative, e.Message);
                     }
                 }
 
@@ -129,20 +131,22 @@ public sealed partial class MainWindow
                                         made >= 0 && (parts[2] is "OK" or "ERROR" or "CANCEL") && finished.Add(done))
                                     {
                                         outputs += made;
-                                        completed++;
                                         if (parts[2] == "OK")
                                         {
+                                            completed++;
                                             ok++;
+                                            if (mode == BatchMode.Retry)
+                                                recovered.Add(job.Image);
                                             Append($"成功：{job.Key}，输出 {made}");
                                         }
                                         else if (parts[2] == "ERROR")
-                                        {
-                                            bad++;
-                                            Append(
-                                                $"失败：{job.Key}，已输出 {made} 对：{(parts.Length==5?parts[4]:"处理失败")}");
-                                        }
+                                            Fail(job.Image, Path.GetRelativePath(a["images"], job.Image),
+                                                 parts.Length == 5 ? parts[4] : "处理失败", made);
                                         else
+                                        {
+                                            completed++;
                                             Append($"已取消：{job.Key}，已输出 {made} 对");
+                                        }
                                         if (active == done)
                                             active = null;
                                         Report();
@@ -173,12 +177,14 @@ public sealed partial class MainWindow
                         break;
                     if (active.HasValue && jobs.TryGetValue(active.Value, out var crashed) &&
                         finished.Add(active.Value))
-                        Fail(crashed.Key, $"处理进程异常退出（{exit}），可能有部分输出，请检查；继续剩余文件。");
+                        Fail(crashed.Image, Path.GetRelativePath(a["images"], crashed.Image),
+                            $"处理进程异常退出（{exit}），可能已有部分输出。");
                     if (finished.Count == 0)
                     {
                         // 连首个 FILE_BEGIN 都未收到时，按启动或协议错误处理本分块，避免无界重试。
                         foreach (var job in pending)
-                            Fail(job.Key, failure ?? $"批处理进程启动或协议错误（退出码 {exit}）");
+                            Fail(job.Image, Path.GetRelativePath(a["images"], job.Image),
+                                failure ?? $"批处理进程启动或协议错误（退出码 {exit}）");
                         break;
                     }
                     pending.RemoveAll(j => finished.Contains(j.Id));
@@ -191,6 +197,6 @@ public sealed partial class MainWindow
                                .Select(
                                    _ => Lane()));
         Report(true);
-        return (ok, bad, outputs);
+        return new(ok, outputs, failures, samples, recovered);
     }
 }

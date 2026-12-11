@@ -83,7 +83,7 @@ function Run-Sample([string]$exe,[string]$version,[int]$workers,[int]$maxChunk){
     }
     $sw.Stop()
     $expected=$Count*$AugmentCount
-    if($countOk-ne$Count -or $made-ne$expected -or (Get-ChildItem $oi -File).Count-ne$expected -or (Get-ChildItem $ol -File).Count-ne$expected){throw 'Output count mismatch'}
+    if($countOk-ne$Count -or $made-ne$expected -or (Get-ChildItem $oi -File | Where-Object Extension -ne '.tsv').Count-ne$expected -or (Get-ChildItem $ol -File).Count-ne$expected){throw 'Output count mismatch'}
     $result=[pscustomobject]@{Version=$version;Workers=$workers;SourceImages=$Count;Outputs=$made;Seconds=[Math]::Round($sw.Elapsed.TotalSeconds,3);ImagesPerSecond=[Math]::Round($made/$sw.Elapsed.TotalSeconds,1);SampledWorkerWorkingSetMiB=[Math]::Round($peakBytes/1MB,1)}
     Write-Host ($result|ConvertTo-Json -Compress)
     return $result
@@ -97,7 +97,7 @@ foreach($workers in $NewWorkers){$results+=Run-Sample $newWorker 'new' $workers 
 $reference=if(Test-Path "$run\baseline_2"){ "$run\baseline_2" }else{"$run\new_$($NewWorkers[0])"}
 $referenceLabels=Get-ChildItem "$reference\labels" -File|Sort-Object Name
 $refHashes=@{};foreach($f in $referenceLabels){$refHashes[$f.Name]=(Get-FileHash $f.FullName).Hash}
-$referenceImages=Get-ChildItem "$reference\images" -File|Sort-Object Name|Select-Object -First 30
+$referenceImages=Get-ChildItem "$reference\images" -File | Where-Object Extension -ne '.tsv' | Sort-Object Name | Select-Object -First 30
 $imageHashes=@{};foreach($f in $referenceImages){$imageHashes[$f.Name]=(Get-FileHash $f.FullName).Hash}
 foreach($result in $results){
     $directory="$run\$($result.Version)_$($result.Workers)"

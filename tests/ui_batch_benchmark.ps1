@@ -1,13 +1,20 @@
-﻿param([string]$FixtureRoot)
+﻿param([string]$FixtureRoot, [string]$AppDirectory, [ValidateSet('tile','augment')][string]$Operation='tile')
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
-if(!$FixtureRoot){$FixtureRoot=(Get-ChildItem $PSScriptRoot -Directory -Filter 'bench_small_*'|Sort-Object Name -Descending|Select-Object -First 1).FullName}
+if(!$AppDirectory){$AppDirectory=Join-Path $root 'release'}
+$AppDirectory=(Resolve-Path -LiteralPath $AppDirectory).Path
+if(!$FixtureRoot){
+    $pattern=if($Operation -eq 'tile'){'bench_small_*'}else{'bench_aug_parallel_*'}
+    $FixtureRoot=(Get-ChildItem $PSScriptRoot -Directory -Filter $pattern|Sort-Object Name -Descending|Select-Object -First 1).FullName
+}
 if(!(Test-Path "$FixtureRoot\images") -or !(Test-Path "$FixtureRoot\labels")){throw 'Run batch_benchmark.ps1 first or specify a valid fixture'}
-$count=(Get-ChildItem "$FixtureRoot\images" -File).Count
-$run=Join-Path $PSScriptRoot ('ui_batch_'+(Get-Date -Format 'yyyyMMdd_HHmmss_fff'))
+$FixtureRoot=(Resolve-Path -LiteralPath $FixtureRoot).Path
+$count=(Get-ChildItem "$FixtureRoot\images" -File | Where-Object Extension -ne '.tsv').Count
+$run=Join-Path $PSScriptRoot ('ui_batch_'+(Get-Date -Format 'yyyyMMdd_HHmmss_fff')+"_$PID")
+$env:DATAENHANCE_USER_DIR=Join-Path $run 'user'
 $oi="$run\images";$ol="$run\labels";New-Item -ItemType Directory -Path $oi,$ol|Out-Null
 Add-Type -AssemblyName UIAutomationClient;Add-Type -AssemblyName UIAutomationTypes
-$p=Start-Process -FilePath "$root\release\DataEnhance.exe" -WorkingDirectory "$root\release" -WindowStyle Hidden -PassThru
+$p=Start-Process -FilePath "$AppDirectory\DataEnhance.exe" -WorkingDirectory $AppDirectory -WindowStyle Hidden -PassThru
 try{
     Start-Sleep -Seconds 2;$p.Refresh();if($p.HasExited -or $p.MainWindowHandle-eq0){throw 'App did not start'}
     $w=[Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
@@ -24,27 +31,58 @@ try{
     if($classBox.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value-ne''){throw 'Placeholder must not be actual input'}
     $hint=Find 'class_info.json  示例：{"class_ids":[0,1],"class_names":["A","B"]}' ([Windows.Automation.ControlType]::Text)
     if($hint.Current.IsOffscreen){throw 'Class format placeholder not visible'}
-    Select-Tab '图像裁切'
+    $tabName=if($Operation -eq 'tile'){'图像裁切'}else{'数据增强'}
+    Select-Tab $tabName
     Field '原始图像目录' "$FixtureRoot\images";Field '原始标签目录' "$FixtureRoot\labels";Field '输出图像目录' $oi;Field '输出标签目录' $ol
-    Field '裁切宽度 (px)' '256';Field '裁切高度 (px)' '256';Field '水平重叠 (px)' '0';Field '垂直重叠 (px)' '0';Field '并行图像数 (1-4)' '2';Field '最小面积 (px²)' '1'
-    $start=Find '开始裁切' ([Windows.Automation.ControlType]::Button)
+    $advanced=$w.FindFirst([Windows.Automation.TreeScope]::Descendants,
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'高级参数'))
+    if($advanced){$advanced.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()}
+    if($Operation -eq 'tile'){
+        Field '裁切宽度 (px)' '256';Field '裁切高度 (px)' '256';Field '水平重叠 (px)' '0';Field '垂直重叠 (px)' '0'
+        Field '并行图像数 (1-4)' '2';Field '最小面积 (px²)' '1'
+        $start=Find '开始裁切' ([Windows.Automation.ControlType]::Button)
+        $outputs=$count; $lanes=2
+    }else{
+        Field '每张图像增强倍数' '5';Field '并行图像数 (1-16)' '8'
+        $start=Find '开始数据增强' ([Windows.Automation.ControlType]::Button)
+        $outputs=5*$count; $lanes=8
+    }
+    if(!$start.Current.IsEnabled){throw 'Start button is disabled before the batch.'}
     $before=Get-Date
     $timer=[Diagnostics.Stopwatch]::StartNew()
     $start.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     $deadline=[DateTime]::Now.AddSeconds(90)
     $summary=''
+    $peak=0L
     do{
-      Start-Sleep -Milliseconds 200
-      $last=Get-ChildItem "$root\release\logs" -Filter '*_Det_tile.log'|Where-Object LastWriteTime -ge $before|Sort-Object LastWriteTime -Descending|Select-Object -First 1
+      Start-Sleep -Milliseconds 100
+      $p.Refresh()
+      $workingSet=$p.WorkingSet64
+      foreach($child in Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)"){
+          $worker=Get-Process -Id $child.ProcessId -ErrorAction SilentlyContinue
+          if($worker){
+              try { $workingSet+=$worker.WorkingSet64 }
+              catch [InvalidOperationException] { }
+              finally { $worker.Dispose() }
+          }
+      }
+      $peak=[Math]::Max($peak,$workingSet)
+      $last=Get-ChildItem "$env:DATAENHANCE_USER_DIR\logs","$AppDirectory\logs" -Filter "*_Det_$Operation.log" -ErrorAction SilentlyContinue|Where-Object LastWriteTime -ge $before|Sort-Object LastWriteTime -Descending|Select-Object -First 1
       if($last){$summary=(Get-Content -LiteralPath $last.FullName -Tail 2 -Encoding utf8 -ErrorAction SilentlyContinue)-join "`n"}
+      if(!$last -and $timer.Elapsed.TotalSeconds -gt 12){throw 'The application did not create a batch log after Start.'}
     }while($summary-notmatch"结束：成功 $count，失败 0" -and [DateTime]::Now-lt$deadline)
     $timer.Stop()
     if($summary-notmatch"结束：成功 $count，失败 0"){throw "Batch did not complete: $summary"}
-    if((Get-ChildItem $oi -File).Count-ne$count -or (Get-ChildItem $ol -File).Count-ne$count){throw 'Output count mismatch'}
-    if($start.Current.IsEnabled){throw 'Completed button is not disabled'}
-    $report="UI benchmark, $count images, 2 lanes, $([Math]::Round($timer.Elapsed.TotalSeconds,2)) s; class watermark visible, output counts verified."
+    if((Get-ChildItem $oi -File -Recurse | Where-Object Extension -ne '.tsv').Count-ne$outputs -or (Get-ChildItem $ol -File -Recurse).Count-ne$outputs){throw 'Output count mismatch'}
+    $report="UI benchmark $Operation, $count images, $lanes lanes, $([Math]::Round($timer.Elapsed.TotalSeconds,2)) s; outputs verified."
     Set-Content "$run\results.txt" ($report+"`n"+$summary) -Encoding utf8
     Write-Host $report;Write-Host $summary
+    if($summary -notmatch '耗时 (?<seconds>[\d.]+) 秒'){throw "Task time missing: $summary"}
+    $seconds=[double]::Parse($Matches.seconds,[Globalization.CultureInfo]::CurrentCulture)
+    [pscustomobject]@{AppDirectory=$AppDirectory; Directory=$run; Operation=$Operation; Images=$count; Outputs=$outputs; TaskSeconds=$seconds
+        UiSeconds=[math]::Round($timer.Elapsed.TotalSeconds,3); OutputsPerSecond=[math]::Round($outputs/$seconds,1)
+        SampledProcessTreeMiB=[math]::Round($peak/1MB,1)} |
+        Export-Csv -LiteralPath "$run\benchmark.csv" -Encoding utf8
 }finally{
     if(!$p.HasExited){$null=$p.CloseMainWindow();$null=$p.WaitForExit(2500);if(!$p.HasExited){Stop-Process -Id $p.Id}}
 }

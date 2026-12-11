@@ -100,7 +100,8 @@ try {
     $image = $editorType.GetMethod('ReadImage',$static).Invoke($null,[object[]]@($dataset.PSObject.BaseObject,[int]0))
     $editorType.GetMethod('SetImage',$instance).Invoke($editor,[object[]]@([int]0,$image.PSObject.BaseObject))
     $modelType = $assembly.GetType('DataEnhance.Annotations.PointPromptModel')
-    $model = $modelType.GetConstructors($instance)[0].Invoke([object[]]@($modelFolder.PSObject.BaseObject))
+    $constructor = $modelType.GetConstructors($instance) | Where-Object { $_.GetParameters().Count -eq 1 }
+    $model = $constructor.Invoke([object[]]@($modelFolder.PSObject.BaseObject))
     $smart = $editorType.GetField('_smart',$instance).GetValue($editor)
     $smart.GetType().GetMethod('SetModel',$instance).Invoke($smart,[object[]]@($model.PSObject.BaseObject))
     $editorType.GetMethod('SetTool',$instance).Invoke($editor,[object[]]@($tool,$false))

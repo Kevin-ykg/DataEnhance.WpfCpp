@@ -1,6 +1,7 @@
 ﻿$ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
 $run=Join-Path $PSScriptRoot ('ui_paths_classes_'+(Get-Date -Format 'yyyyMMdd_HHmmss_fff'))
+$env:DATAENHANCE_USER_DIR=Join-Path $run 'user'
 $dataset="$run\训练数据";$images="$dataset\images";$labels="$dataset\labels";$otherLabels="$run\标签来源\labels"
 New-Item -ItemType Directory -Path $images,$labels,$otherLabels|Out-Null
 Add-Type -AssemblyName System.Drawing
@@ -98,14 +99,17 @@ try{
     AssertField '输出图像目录' "$dataset\images_aug";AssertField '输出标签目录' "$dataset\labels_aug"
     AssertDirectories @("$dataset\images_aug","$dataset\labels_aug")
     AssertText '增强后单个对象的有效像素面积';AssertText '相同图像、参数和随机种子可复现增强结果'
+    $advanced=$w.FindFirst([Windows.Automation.TreeScope]::Descendants,
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'高级参数'))
+    $advanced.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
     SetField '并行图像数 (1-16)' '16';AssertField '并行图像数 (1-16)' '16'
     SetField '每张图像增强倍数' '2'
     $start=Find '开始数据增强' ([Windows.Automation.ControlType]::Button)
     $start.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     $deadline=[DateTime]::Now.AddSeconds(20)
-    do{Start-Sleep -Milliseconds 200}while((Get-ChildItem "$dataset\labels_aug" -File).Count-lt4-and[DateTime]::Now-lt$deadline)
+    do{Start-Sleep -Milliseconds 200}while((Get-ChildItem "$dataset\labels_aug" -File -Recurse).Count-lt4-and[DateTime]::Now-lt$deadline)
     Start-Sleep -Milliseconds 400
-    if((Get-ChildItem "$dataset\images_aug" -File).Count-ne4-or (Get-ChildItem "$dataset\labels_aug" -File).Count-ne4){throw 'Augment outputs incorrect'}
+    if((Get-ChildItem "$dataset\images_aug" -File -Recurse -Filter '*.png').Count-ne4-or (Get-ChildItem "$dataset\labels_aug" -File -Recurse).Count-ne4){throw 'Augment outputs incorrect'}
     SelectTab '标注可视化'
     SetField '图像目录' $images;SetField '标签目录' $labels
     LoadPreview

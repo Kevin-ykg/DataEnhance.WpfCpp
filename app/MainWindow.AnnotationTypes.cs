@@ -16,32 +16,28 @@ public sealed partial class MainWindow
     };
 
     private static string AnnotationMismatch(string selected, string actual, string location) =>
-        $"标注数据类型与左上角选择的任务类型不一致！\n当前选择：{AnnotationTypeName(selected)}\n" +
+        $"标注数据类型与本页选择的任务类型不一致！\n当前选择：{AnnotationTypeName(selected)}\n" +
         $"检测到：{(actual == "Seg/Obb" ? "Seg 或 Obb（四点标注）" : AnnotationTypeName(actual))}\n" +
         $"位置：{location}\n请切换任务类型或检查标注数据后重试。";
 
     // Seg 与 Obb 都能写成四组坐标。字段数相同时保留用户选择的任务类型，并返回歧义提示。
-    private static bool CheckAnnotationType(string label, string selected, string? cancel = null)
+    private static bool CheckAnnotationType(string label, string selected, Func<bool>? stopping = null)
     {
-        if (!File.Exists(label))
-            return false; // existing missing-label policy remains authoritative
         bool quadrilateral = false;
         try
         {
-            if (new FileInfo(label).Length > 64L * 1024 * 1024)
-                return false; // native parser handles oversized files
+            using var stream = File.OpenRead(label);
+            if (stream.Length > 64L * 1024 * 1024)
+                return false;
+            using var reader = new StreamReader(stream);
             int lineNumber = 0;
-            foreach (string line in File.ReadLines(label))
+            while (reader.ReadLine() is string line)
             {
-                if (cancel != null && File.Exists(cancel))
+                if (stopping?.Invoke() == true)
                     return false;
                 ++lineNumber;
                 var fields = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
                 if (fields.Length == 0)
-                    continue;
-                // 坏行由实际解析阶段报出，任务类型预检只使用可识别的行。
-                if (!fields.All(f => double.TryParse(f, NumberStyles.Float, CultureInfo.InvariantCulture, out double n)
-                                     && double.IsFinite(n)))
                     continue;
                 string? actual = fields.Length switch
                 {
@@ -51,7 +47,11 @@ public sealed partial class MainWindow
                     >= 7 when fields.Length % 2 == 1 => "Seg",
                     _ => null
                 };
-                if (actual == null)
+                if (actual == null || actual == selected)
+                    continue;
+                // 只为需要报错或提示的候选行解析数字。坏行和缺失文件仍由 worker 报告。
+                if (!fields.All(f => double.TryParse(f, NumberStyles.Float, CultureInfo.InvariantCulture, out double n)
+                                     && double.IsFinite(n)))
                     continue;
                 if (actual == "Seg/Obb")
                 {
@@ -61,8 +61,7 @@ public sealed partial class MainWindow
                         continue;
                     }
                 }
-                if (actual != selected)
-                    throw new AnnotationTypeMismatchException(AnnotationMismatch(selected, actual, $"{label}，第 {lineNumber} 行"));
+                throw new AnnotationTypeMismatchException(AnnotationMismatch(selected, actual, $"{label}，第 {lineNumber} 行"));
             }
         }
         catch (IOException) { /* existing per-file parser reports unreadable labels */ }
@@ -85,20 +84,25 @@ public sealed partial class MainWindow
         return label;
     }
 
-    private static bool CheckDatasetAnnotationTypes(Dictionary<string, string> a, List<string> files)
+    private bool CheckDatasetAnnotationTypes(Dictionary<string, string> a, List<string> files,
+                                             IReadOnlyDictionary<string, int>? stemCounts = null)
     {
-        var stemCounts = files.GroupBy(x => Path.GetFileNameWithoutExtension(x)!, StringComparer.OrdinalIgnoreCase)
-                             .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
+        stemCounts ??= CountImageStems(files);
         bool ambiguous = false;
+        Func<bool> stopping = () => _stopping;
         foreach (string image in files)
         {
-            if (File.Exists(a["cancel"]))
+            if (_stopping)
                 break;
             string label = ResolveImageLabel(a, image, stemCounts);
-            ambiguous |= CheckAnnotationType(label, a["task"], a["cancel"]);
+            ambiguous |= CheckAnnotationType(label, a["task"], stopping);
         }
         return ambiguous;
     }
 
-    private const string FourPointNotice = "四点标注可同时属于 Seg 或 Obb，仅凭 TXT 格式无法区分，请确认左上角任务类型。";
+    private static Dictionary<string, int> CountImageStems(IEnumerable<string> files) =>
+        files.GroupBy(x => Path.GetFileNameWithoutExtension(x), StringComparer.OrdinalIgnoreCase)
+             .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
+
+    private const string FourPointNotice = "四点标注可同时属于 Seg 或 Obb，仅凭 TXT 格式无法区分，请确认本页任务类型。";
 }

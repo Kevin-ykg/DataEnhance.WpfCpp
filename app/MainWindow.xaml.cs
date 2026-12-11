@@ -8,23 +8,20 @@ namespace DataEnhance;
 /// <summary>管理主窗口与应用生命周期。表单、布局、批处理和预览分别放在对应的 partial 文件中。</summary>
 public sealed partial class MainWindow : Window
 {
-    private bool _busy, _stopping, _previewBusy;
+    private bool _busy, _previewBusy;
+    private volatile bool _stopping;
     private bool _checkingHalcon;
     private Page? _activePage;
     private bool CanBrowseDuringBatch => !_busy || _activePage == _pages.GetValueOrDefault("tile") ||
                                          _activePage == _pages.GetValueOrDefault("augment");
-    private bool CanPreview => CanBrowseDuringBatch && !_previewBusy;
+    private bool CanPreview => CanBrowseDuringBatch && !_previewBusy && !_splitPage.IsRunning;
+    private bool CanStartOperation => !_busy && !_previewBusy && !_checkingHalcon && !_splitPage.IsRunning;
     private string? _cancelPath;
     private StreamWriter? _writer;
     private string? _currentLog;
     private readonly Queue<string> _visible = new();
     private DateTime _lastPaint;
-    private string TaskName => _task.SelectedIndex switch {
-        1 => "Seg",
-        2 => "Obb",
-        _ => "Det"
-    };
-    private string LogFolder => Path.Combine(AppContext.BaseDirectory, "logs");
+    private static string LogFolder => UserStorage.LogDirectory;
     public MainWindow()
     {
         InitializeComponent();
@@ -34,6 +31,9 @@ public sealed partial class MainWindow : Window
         MinWidth = Math.Min(620, Width);
         MinHeight = Math.Min(400, Height);
         RegisterPages();
+        _splitPage.SetAnnotationSource(() => _annotationEditor.ActiveDataset?.Options);
+        _splitPage.RunningChanged += UpdateInteractionState;
+        _annotationEditor.ActiveDatasetChanged += UpdateInteractionState;
         _tabs.SelectionChanged += (_, e) =>
         {
             // 子页内部的列表和下拉框也会冒泡 SelectionChanged，只处理主导航本身。
@@ -42,21 +42,17 @@ public sealed partial class MainWindow : Window
                 if (e.RemovedItems.Contains(_annotationTab) && !_annotationEditor.ConfirmTabDeparture())
                     _tabs.SelectedItem = _annotationTab;
                 UpdateWorkspaceLayout();
+                RefreshAllActions();
             }
         };
         UpdateWorkspaceLayout();
 
-        _task.SelectionChanged += (_, _) =>
-        {
-            _obb.Visibility = TaskName == "Obb" ? Visibility.Visible : Visibility.Collapsed;
-            ClearPreview("任务已切换，请重新加载数据");
-            RefreshAllActions();
-        };
         Loaded += (_, _) => ApplyResponsiveLayout();
         SizeChanged += (_, _) => ApplyResponsiveLayout();
         PreviewKeyDown += async (_, e) =>
         {
             if (_tabs.SelectedItem is TabItem { Tag: "preview" } && CanPreview && Keyboard.FocusedElement is not TextBox &&
+                !_pages["preview"].TaskSettings.IsKeyboardFocusWithin &&
                 (e.Key == Key.A || e.Key == Key.D || e.Key == Key.Left || e.Key == Key.Right))
             {
                 e.Handled = true;
@@ -65,7 +61,7 @@ public sealed partial class MainWindow : Window
         };
         Closing += (_, e) =>
         {
-            if (_busy || _previewBusy || _checkingHalcon)
+            if (!CanStartOperation)
             {
                 e.Cancel = true;
                 MessageBox.Show("请先停止任务并等待当前操作结束。", "任务正在运行");
@@ -81,11 +77,11 @@ public sealed partial class MainWindow : Window
 
     private async void HalconCheck_Click(object sender, RoutedEventArgs e)
     {
-        if (_busy || _checkingHalcon)
+        if (!CanStartOperation)
             return;
         void Status(string text) => _halconExportStatus.Text = _halconImportStatus.Text = text;
         _checkingHalcon = true;
-        RefreshAllActions();
+        UpdateInteractionState();
         Status("正在检查 HALCON 转换环境…");
         string? version = null, module = null, diagnostic = null;
         try
@@ -106,7 +102,7 @@ public sealed partial class MainWindow : Window
         finally
         {
             _checkingHalcon = false;
-            RefreshAllActions();
+            UpdateInteractionState();
         }
     }
 }

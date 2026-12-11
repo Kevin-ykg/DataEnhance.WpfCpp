@@ -8,6 +8,7 @@
 #include <random>
 #include <set>
 #include <sstream>
+#include <string_view>
 using namespace ds;
 // 步长无法整除时将最后一块贴到右边或底边，确保原图边缘被覆盖。
 static std::vector<int> positions(int size, int tile, int step)
@@ -25,15 +26,79 @@ static std::wstring suffix(fs::path p)
     std::transform(s.begin(), s.end(), s.begin(), ::towlower);
     return s;
 }
+struct SourceOrigin
+{
+    std::string sha256, original;
+};
+
+static bool legacyDerivedName(const fs::path &source)
+{
+    auto name = source.stem().wstring();
+    std::transform(name.begin(), name.end(), name.begin(), ::towlower);
+    std::wstring_view stem = name;
+    if (stem.size() >= 6 && stem.substr(stem.size() - 6) == L"_empty")
+        stem.remove_suffix(6);
+    auto last = stem.rfind(L'_');
+    if (last == std::wstring_view::npos)
+        return false;
+    auto digitsAfter = [](std::wstring_view piece, std::wstring_view prefix) {
+        return piece.size() > prefix.size() && piece.substr(0, prefix.size()) == prefix &&
+               std::all_of(piece.begin() + prefix.size(), piece.end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; });
+    };
+    auto tail = stem.substr(last);
+    if (digitsAfter(tail, L"_aug"))
+        return true;
+    auto head = stem.substr(0, last);
+    auto penultimate = head.rfind(L'_');
+    return penultimate != std::wstring_view::npos && digitsAfter(head.substr(penultimate), L"_x") && digitsAfter(tail, L"_y");
+}
+
+static SourceOrigin readOrigin(const fs::path &source)
+{
+    auto sidecar = source;
+    sidecar += L".origin.tsv";
+    auto contents = readBoundedText(sidecar, 256 * 1024, "Image origin record is oversized");
+    if (!contents)
+    {
+        // 旧版派生图仍可用于处理，但没有证据时保留未知标志，阻止其被当作独立原图分组。
+        return {legacyDerivedName(source) ? "unknown" : "",
+                utf8(fs::absolute(source).lexically_normal().wstring())};
+    }
+    std::istringstream text(std::move(*contents));
+    std::string row, field;
+    std::getline(text, row);
+    if (!row.empty() && row.back() == '\r')
+        row.pop_back();
+    std::istringstream fields(row);
+    std::vector<std::string> values;
+    while (std::getline(fields, field, '\t'))
+        values.push_back(field);
+    if (values.size() != 5 || values[0] != "dataenhance-origin-v1" || values[2].empty() || values[3].empty() ||
+        (values[1] != "unknown" && (values[1].size() != 64 ||
+         values[1].find_first_not_of("0123456789abcdef") != std::string::npos)) ||
+        (values[4] != "tile" && values[4] != "augment" && values[4] != "augment-copy" && values[4] != "original") ||
+        std::getline(text, field))
+        throw std::runtime_error("Invalid image origin record");
+    return {values[1], values[2]};
+}
+
+static std::string originRecord(const fs::path &source, const SourceOrigin &origin, const char *operation)
+{
+    // 保留根图摘要和路径，同时记录本次操作的直接输入，供后续划分合并全部后代。
+    return "dataenhance-origin-v1\t" + origin.sha256 + "\t" + origin.original + "\t" +
+           utf8(fs::absolute(source).lexically_normal().wstring()) + "\t" + operation + "\n";
+}
+
 static void output(const Args &a, fs::path src, std::wstring stem, const cv::Mat &img, const Labels &l, Task t,
-                   bool angle, bool deg)
+                   bool angle, bool deg, const std::string &origin)
 {
     auto ip = fs::path(get(a, L"outImages")) / (stem + suffix(src));
     auto lp = fs::path(get(a, L"outLabels")) / (stem + L".txt");
-    savePair(ip, lp, img, labelText(l, img.size(), t, angle, deg));
+    savePair(ip, lp, img, labelText(l, img.size(), t, angle, deg), origin);
 }
 // 每张源图只解码并解析一次。正常裁切使用引用原缓冲区的 ROI，小图需要分配补边缓冲区。
-static int tile(const Args &a, fs::path src, const cv::Mat &img, const Labels &labels, Task t, bool deg, int &produced)
+static int tile(const Args &a, fs::path src, const cv::Mat &img, const Labels &labels, Task t, bool deg, int &produced,
+                const std::string &origin)
 {
     int w = integer(a, L"width", 640, 1, 8192), h = integer(a, L"height", 640, 1, 8192),
         sx = get(a, L"overlapX").empty() ? integer(a, L"strideX", std::min(600, w), 1, w)
@@ -69,7 +134,7 @@ static int tile(const Args &a, fs::path src, const cv::Mat &img, const Labels &l
                 }
                 auto s = src.stem().wstring() + L"_x" + std::to_wstring(x) + L"_y" + std::to_wstring(y) +
                          (l.empty() ? L"_empty" : L"");
-                output(a, src, s, roi, l, t, angle, deg);
+                output(a, src, s, roi, l, t, angle, deg, origin);
                 count++;
             }
     }
@@ -82,12 +147,12 @@ static int tile(const Args &a, fs::path src, const cv::Mat &img, const Labels &l
     return count;
 }
 // 像素与标注顶点使用同一仿射或透视矩阵，变换后的轮廓仍对齐目标。
-static void warp(cv::Mat &image, Labels &labels, const cv::Mat &m, bool perspective, cv::Mat &dst)
+static void warp(const cv::Mat &source, cv::Mat &image, Labels &labels, const cv::Mat &m, bool perspective, cv::Mat &dst)
 {
     if (perspective)
-        cv::warpPerspective(image, dst, m, image.size(), cv::INTER_LINEAR, cv::BORDER_CONSTANT);
+        cv::warpPerspective(source, dst, m, source.size(), cv::INTER_LINEAR, cv::BORDER_CONSTANT);
     else
-        cv::warpAffine(image, dst, m, image.size(), cv::INTER_LINEAR, cv::BORDER_CONSTANT);
+        cv::warpAffine(source, dst, m, source.size(), cv::INTER_LINEAR, cv::BORDER_CONSTANT);
     for (auto &l : labels)
     {
         Poly p;
@@ -102,7 +167,7 @@ static void warp(cv::Mat &image, Labels &labels, const cv::Mat &m, bool perspect
 }
 // 逐张生成增强样本，降低增强倍数增加时的峰值内存。
 static int augment(const Args &a, fs::path src, const cv::Mat &original, const Labels &labels, Task t, bool deg,
-                   int &produced)
+                   int &produced, const std::string &origin)
 {
     const int n = integer(a, L"count", 5, 1, 100), w = original.cols, h = original.rows;
     double min = number(a, L"minArea", 10, 0, 1e9);
@@ -141,8 +206,8 @@ static int augment(const Args &a, fs::path src, const cv::Mat &original, const L
         for (int i = 1; i <= n; i++)
         {
             checkCancel(a);
-            // 复用图像、变换和噪声缓冲区。随机数调用顺序、变换顺序及插值方式决定可复现性。
-            original.copyTo(image);
+            // 第一个变换读原图并写入工作缓冲区。只有原地遮挡需要先复制原图。
+            bool hasBuffer = false;
             l = labels;
             selected.clear();
             for (int k : enabled)
@@ -152,11 +217,12 @@ static int augment(const Args &a, fs::path src, const cv::Mat &original, const L
                 selected.push_back(enabled[std::uniform_int_distribution<size_t>(0, enabled.size() - 1)(rng)]);
             for (int k : selected)
             {
+                const auto &source = hasBuffer ? image : original;
                 switch (k)
                 {
                 case 0: {
                     auto m = cv::getRotationMatrix2D({w / 2.f, h / 2.f}, u(-maxRot, maxRot), 1);
-                    warp(image, l, m, false, scratch);
+                    warp(source, image, l, m, false, scratch);
                     break;
                 }
                 case 1: {
@@ -166,18 +232,19 @@ static int augment(const Args &a, fs::path src, const cv::Mat &original, const L
                         p.x += float(u(-off, off) * w);
                         p.y += float(u(-off, off) * h);
                     }
-                    if (cv::isContourConvex(to) && std::abs(cv::contourArea(to)) > 1.0)
-                        warp(image, l, cv::getPerspectiveTransform(from, to), true, scratch);
+                    if (!cv::isContourConvex(to) || std::abs(cv::contourArea(to)) <= 1.0)
+                        continue;
+                    warp(source, image, l, cv::getPerspectiveTransform(from, to), true, scratch);
                     break;
                 }
                 case 2: {
                     cv::Mat m = (cv::Mat_<double>(2, 3) << 1, 0, u(-shift, shift) * w, 0, 1, u(-shift, shift) * h);
-                    warp(image, l, m, false, scratch);
+                    warp(source, image, l, m, false, scratch);
                     break;
                 }
                 case 3: {
                     int code = std::uniform_int_distribution<int>(-1, 1)(rng);
-                    cv::flip(image, image, code);
+                    cv::flip(source, image, code);
                     for (auto &q : l)
                         for (auto &p : q.points)
                         {
@@ -189,22 +256,24 @@ static int augment(const Args &a, fs::path src, const cv::Mat &original, const L
                     break;
                 }
                 case 4:
-                    image.convertTo(image, -1, u(bmin, bmax), 0);
+                    source.convertTo(image, -1, u(bmin, bmax), 0);
                     break;
                 case 5: {
                     double f = u(cmin, cmax);
-                    image.convertTo(image, -1, f, 128 * (1 - f));
+                    source.convertTo(image, -1, f, 128 * (1 - f));
                     break;
                 }
                 case 6: {
-                    noise.create(image.size(), CV_16SC3);
+                    noise.create(source.size(), CV_16SC3);
                     cv::RNG crng(rng());
                     crng.fill(noise, cv::RNG::NORMAL, 0, sigma);
-                    cv::add(image, noise, noiseSum, cv::noArray(), CV_16S);
+                    cv::add(source, noise, noiseSum, cv::noArray(), CV_16S);
                     noiseSum.convertTo(image, CV_8U);
                     break;
                 }
                 case 7: {
+                    if (!hasBuffer)
+                        original.copyTo(image);
                     int hw = std::min(hole, w), hh = std::min(hole, h);
                     int placed = 0;
                     for (int tries = 0; tries < holes * 64 && placed < holes; tries++)
@@ -234,12 +303,13 @@ static int augment(const Args &a, fs::path src, const cv::Mat &original, const L
                     break;
                 }
                 }
+                hasBuffer = true;
             }
             l = clipped(l, t, {0, 0, float(w), float(h)}, min);
             if (l.empty() && !keepEmpty)
                 continue;
             auto s = stem + L"_aug" + std::to_wstring(i) + (l.empty() ? L"_empty" : L"");
-            output(a, src, s, image, l, t, angleOutput, deg);
+            output(a, src, s, hasBuffer ? image : original, l, t, angleOutput, deg, origin);
             count++;
         }
     }
@@ -356,6 +426,31 @@ static cv::Mat offsetMask(const cv::Mat &component, cv::Point &origin, cv::Size 
     return adjusted;
 }
 
+// 二次核对最终保留的连通域。局部坐标来自原图，缩放规则与模型提示点一致。
+static bool componentMatchesPrompts(const Args &a, const cv::Mat &component, int width, int height)
+{
+    const auto points = get(a, L"promptPoints");
+    if (points.empty())
+        return true;
+    std::wistringstream stream(points);
+    stream.imbue(std::locale::classic());
+    double x, y;
+    int type, count = 0;
+    bool matches = true;
+    while (stream >> x)
+    {
+        if (!(stream >> y >> type) || !std::isfinite(x) || !std::isfinite(y) ||
+            x < 0 || x >= width || y < 0 || y >= height || (type != 0 && type != 1) || ++count > 128)
+            throw std::runtime_error("Invalid mask prompt points");
+        const int col = std::min(component.cols - 1, int(x * component.cols / width));
+        const int row = std::min(component.rows - 1, int(y * component.rows / height));
+        matches = matches && ((component.at<unsigned char>(row, col) != 0) == (type == 1));
+    }
+    if (!stream.eof())
+        throw std::runtime_error("Invalid mask prompt points");
+    return matches;
+}
+
 // 从提示点所在的连通域生成局部图像像素坐标。调用端将局部坐标平移回原图。
 static int maskShape(const Args &a, Task t)
 {
@@ -401,6 +496,9 @@ static int maskShape(const Args &a, Task t)
         if (flag(a, L"smallTarget") && cv::countNonZero(component) > component.total() * .55)
             return 0;
     }
+
+    if (!componentMatchesPrompts(a, component, width, height))
+        return 0;
 
     cv::Point regionOrigin, outlineOrigin;
     cv::Size image(width, height), outlineSize(width, height);
@@ -476,13 +574,14 @@ static int maskShape(const Args &a, Task t)
 // 单图 CLI 和批次清单共用此入口。每张图的解码缓冲区在处理下一行前释放。
 static int processFile(const Args &a, int &produced)
 {
-    checkCancel(a);
     auto op = get(a, L"op");
     auto t = task(a);
     if (op == L"maskShape")
         return maskShape(a, t);
     bool deg = flag(a, L"degrees");
     fs::path src = get(a, L"image");
+    bool derived = op == L"tile" || op == L"augment";
+    auto origin = derived ? readOrigin(src) : SourceOrigin{};
     // 带 _empty 后缀的裁切负样本按规则跳过。选择保留时，按原名和原字节复制一对图像及标签。
     if (op == L"augment")
     {
@@ -496,20 +595,23 @@ static int processFile(const Args &a, int &produced)
             bool missing = flag(a, L"missingEmpty");
             readLabels(label, readImageSize(src), t, deg, missing);
             auto text = fs::exists(label) ? readText(label) : std::string{};
+            if (origin.sha256.empty())
+                origin.sha256 = imageSha256(src);
             checkCancel(a);
             copyImagePair(src, fs::path(get(a, L"outImages")) / src.filename(),
-                          fs::path(get(a, L"outLabels")) / (src.stem().wstring() + L".txt"), text);
+                          fs::path(get(a, L"outLabels")) / (src.stem().wstring() + L".txt"), text,
+                          originRecord(src, origin, "augment-copy"));
             produced = 1;
             line("INFO retained original _empty image: " + utf8(src.filename().wstring()));
             return produced;
         }
     }
-    auto img = readImage(src);
+    auto img = readImage(src, derived && origin.sha256.empty() ? &origin.sha256 : nullptr);
     auto labels = readLabels(get(a, L"label"), img.size(), t, deg, flag(a, L"missingEmpty"));
     if (op == L"tile")
-        return tile(a, src, img, labels, t, deg, produced);
+        return tile(a, src, img, labels, t, deg, produced, originRecord(src, origin, "tile"));
     if (op == L"augment")
-        return augment(a, src, img, labels, t, deg, produced);
+        return augment(a, src, img, labels, t, deg, produced, originRecord(src, origin, "augment"));
     if (op == L"preview")
         return preview(a, img, labels);
     throw std::runtime_error("Unknown operation");
@@ -533,6 +635,7 @@ static int processBatch(const Args &base)
     std::ifstream f(fs::path(get(base, L"manifest")), std::ios::binary);
     if (!f)
         throw std::runtime_error("Cannot open batch manifest");
+    Args a = base;
     std::string row;
     while (std::getline(f, row))
     {
@@ -547,7 +650,6 @@ static int processBatch(const Args &base)
         if (fields.size() != 5 || fields[0].empty() || fields[0].find_first_not_of("0123456789") != std::string::npos)
             throw std::runtime_error("Invalid batch manifest record");
         const std::string id = fields[0];
-        Args a = base;
         a[L"image"] = wide(fields[1]);
         a[L"label"] = wide(fields[2]);
         a[L"outImages"] = wide(fields[3]);
@@ -587,6 +689,7 @@ int wmain(int argc, wchar_t **argv)
         configureOpenCv();
         if (!get(a, L"manifest").empty())
             return processBatch(a);
+        checkCancel(a);
         int produced = 0;
         int count = processFile(a, produced);
         line("OK " + std::to_string(count));

@@ -42,19 +42,28 @@ internal static class DatasetFiles
     }
     internal static bool Overlaps(string a, string b) => ContainsPath(a, b) || ContainsPath(b, a);
     // 即使目标尚未创建，也要检查现有父目录是否通过联接或符号链接指向其他位置。
-    internal static void RequirePlainPath(string path)
+    internal static void RequirePlainPath(string path, HashSet<string>? checkedDirectories = null)
     {
-        for (string? current = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)); current != null;
+        string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        List<string>? verified = null;
+        for (string? current = full; current != null;
              current = Path.GetDirectoryName(current))
         {
+            if (current != full && checkedDirectories?.Contains(current) == true)
+                break;
             try
             {
-                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                var attributes = File.GetAttributes(current);
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
                     throw new IOException("不支持通过符号链接或目录联接处理数据：" + current);
+                if (checkedDirectories != null && (attributes & FileAttributes.Directory) != 0)
+                    (verified ??= []).Add(current);
             }
             catch (FileNotFoundException) { }
             catch (DirectoryNotFoundException) { }
         }
+        if (verified != null)
+            checkedDirectories!.UnionWith(verified);
     }
     internal static void ValidateOutputDirectories(string images, string labels, string outImages, string outLabels)
     {

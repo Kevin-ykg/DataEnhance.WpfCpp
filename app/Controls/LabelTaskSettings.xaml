@@ -1,0 +1,27 @@
+<UserControl x:Class="DataEnhance.Controls.LabelTaskSettings"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:c="clr-namespace:DataEnhance.Controls">
+    <WrapPanel>
+        <c:CopyableText Text="任务类型" Margin="4,0,5,0" VerticalAlignment="Center" />
+        <ComboBox x:Name="TaskSelector" SelectedIndex="0" MinWidth="150" AutomationProperties.Name="任务类型">
+            <ComboBoxItem Content="Det · 目标检测" />
+            <ComboBoxItem Content="Seg · 实例分割" />
+            <ComboBoxItem Content="Obb · 旋转框" />
+        </ComboBox>
+        <WrapPanel x:Name="AngleOptions" Visibility="Collapsed">
+            <c:CopyableText Text="OBB 角度单位" Margin="8,0,5,0" VerticalAlignment="Center" />
+            <ComboBox x:Name="AngleUnit" SelectedIndex="0" AutomationProperties.Name="OBB 角度单位">
+                <ComboBoxItem Content="rad（弧度）" />
+                <ComboBoxItem Content="deg（角度）" />
+            </ComboBox>
+            <StackPanel x:Name="OutputFormat" Orientation="Horizontal">
+                <c:CopyableText Text="OBB 输出格式" Margin="8,0,5,0" VerticalAlignment="Center" />
+                <ComboBox x:Name="FormatSelector" SelectedIndex="0" AutomationProperties.Name="OBB 输出格式">
+                    <ComboBoxItem Content="四点" />
+                    <ComboBoxItem Content="中心 + 角度" />
+                </ComboBox>
+            </StackPanel>
+        </WrapPanel>
+    </WrapPanel>
+</UserControl>

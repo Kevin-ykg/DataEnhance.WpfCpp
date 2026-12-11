@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Buffers;
+using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Text.Encodings.Web;
@@ -14,9 +16,10 @@ internal enum ExportFormat { Yolo, Coco, Voc, LabelMe, Dota }
 
 internal sealed record ExportOptions(ExportFormat Format, string Directory, bool CurrentOnly, bool IncludeImages);
 internal sealed record ExportFrame(AnnotationImage Image, Size Size, int Depth, AnnotationShape[] Shapes);
-internal sealed record ExportResult(string Directory, int Images, int Objects);
+internal sealed record ExportResult(string Directory, int Images, long Objects);
+internal sealed record DatasetProgress(string Stage, int Completed, int Total);
 
-internal static class AnnotationExporter
+internal static partial class AnnotationExporter
 {
     private static readonly UTF8Encoding Utf8 = new(false);
     private static readonly JsonSerializerOptions Json = new()
@@ -45,8 +48,13 @@ internal static class AnnotationExporter
         return formats.ToArray();
     }
 
-    internal static ExportResult Export(AnnotationDataset dataset, ExportFrame? current, ExportOptions options)
+    internal static ExportResult Export(AnnotationDataset dataset, ExportFrame? current, ExportOptions options) =>
+        ExportWithProgress(dataset, current, options, null, default);
+
+    internal static ExportResult ExportWithProgress(AnnotationDataset dataset, ExportFrame? current, ExportOptions options,
+                                                    IProgress<DatasetProgress>? progress, CancellationToken cancellation)
     {
+        cancellation.ThrowIfCancellationRequested();
         if (!Choices(dataset.Options.Task).Any(choice => choice.Value == options.Format))
             throw new ArgumentException("当前任务不支持所选导出格式。");
 
@@ -61,35 +69,55 @@ internal static class AnnotationExporter
         try
         {
             var classNames = new SortedDictionary<int, string>(new Dictionary<int, string>(dataset.ClassNames));
-            var images = new List<object>();
-            var annotations = new List<object>();
-            int imageCount = 0, objectCount = 0;
-            foreach (var frame in ReadFrames(dataset, current, options.CurrentOnly))
+            AnnotationImage[] candidates = options.CurrentOnly ? current == null ? [] : [current.Image] : dataset.Images;
+            int imageCount = 0, scanned = 0;
+            long objectCount = 0;
+            var refresh = Stopwatch.StartNew();
+            progress?.Report(new("正在导出图像和标注", 0, candidates.Length));
+            using (var coco = options.Format == ExportFormat.Coco ? new CocoWriter(staging) : null)
             {
-                foreach (var shape in frame.Shapes)
-                    classNames.TryAdd(shape.ClassId, $"class_{shape.ClassId}");
-                if (options.IncludeImages)
+                foreach (var image in candidates)
                 {
-                    string dest = CreatePath(staging, "images", frame.Image.Name);
-                    File.Copy(frame.Image.Path, dest);
+                    cancellation.ThrowIfCancellationRequested();
+                    ExportFrame? frame = current != null && ReferenceEquals(current.Image, image)
+                        ? current : ReadFrame(dataset, image, cancellation);
+                    if (frame != null)
+                    {
+                        if (options.IncludeImages)
+                        {
+                            string destination = CreatePath(staging, "images", frame.Image.Name);
+                            CopyImage(frame.Image.Path, destination, cancellation);
+                            string origin = ImageOrigin.Sidecar(frame.Image.Path);
+                            if (File.Exists(origin))
+                            {
+                                DatasetFiles.RequirePlainPath(origin);
+                                CopyImage(origin, ImageOrigin.Sidecar(destination), cancellation);
+                            }
+                        }
+                        imageCount++;
+                        foreach (var shape in frame.Shapes)
+                            if (!classNames.ContainsKey(shape.ClassId))
+                                classNames.Add(shape.ClassId, $"class_{shape.ClassId}");
+                        if (coco != null)
+                            coco.Write(frame, dataset.Options.Task, options.IncludeImages, imageCount, objectCount, cancellation);
+                        else
+                            WriteFrame(staging, published, frame, dataset.Options, options, classNames);
+                        objectCount += frame.Shapes.Length;
+                    }
+                    scanned++;
+                    if (scanned == candidates.Length || refresh.ElapsedMilliseconds >= 100)
+                    {
+                        progress?.Report(new("正在导出图像和标注", scanned, candidates.Length));
+                        refresh.Restart();
+                    }
                 }
-                imageCount++;
-                if (options.Format == ExportFormat.Coco)
-                    WriteCocoFrame(frame, dataset.Options.Task, options.IncludeImages, imageCount, images, annotations);
-                else
-                    WriteFrame(staging, published, frame, dataset.Options, options, classNames);
-                objectCount += frame.Shapes.Length;
-            }
-            if (imageCount == 0)
-                throw new InvalidOperationException("当前范围内没有已保存或已编辑的标注。请标注或保存空标签后再导出。");
-
-            if (options.Format == ExportFormat.Coco)
-            {
-                var categories = classNames.Keys.Select(id => new { id = CategoryId(id), name = Name(classNames, id), yolo_id = id });
-                WriteJson(Path.Combine(staging, "annotations.json"), new
+                if (imageCount == 0)
+                    throw new InvalidOperationException("当前范围内没有已保存或已编辑的标注。请标注或保存空标签后再导出。");
+                if (coco != null)
                 {
-                    info = new { description = "DataEnhance" }, images, annotations, categories
-                });
+                    progress?.Report(new("正在汇总 COCO 标注", 0, 0));
+                    coco.Complete(classNames, cancellation);
+                }
             }
             if ((options.Format is ExportFormat.Yolo or ExportFormat.Dota) && classNames.Count > 0)
             {
@@ -98,6 +126,7 @@ internal static class AnnotationExporter
                     class_ids = classNames.Keys, class_names = classNames.Values
                 });
             }
+            cancellation.ThrowIfCancellationRequested();
             Directory.Move(staging, published);
             return new(published, imageCount, objectCount);
         }
@@ -114,34 +143,54 @@ internal static class AnnotationExporter
         }
     }
 
-    private static IEnumerable<ExportFrame> ReadFrames(AnnotationDataset dataset, ExportFrame? current, bool currentOnly)
+    internal static ExportFrame? ReadFrame(AnnotationDataset dataset, AnnotationImage image, CancellationToken cancellation)
     {
-        foreach (var image in dataset.Images)
+        if (!File.Exists(image.Label))
+            return null;
+        try
         {
-            if (current != null && ReferenceEquals(current.Image, image))
-            {
-                yield return current;
-                continue;
-            }
-            if (currentOnly || !File.Exists(image.Label))
-                continue;
-            ExportFrame frame;
-            try
-            {
-                using var stream = File.OpenRead(image.Path);
-                var bitmap = BitmapDecoder.Create(stream, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None).Frames[0];
-                var size = new Size(bitmap.PixelWidth, bitmap.PixelHeight);
-                var labels = YoloAnnotationFile.Read(image.Label, size, dataset.Options);
-                if (labels.Snapshot.Text == null)
-                    throw new IOException("导出过程中标签文件已移除。");
-                frame = new(image, size, ColorDepth(bitmap.Format), labels.Shapes);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
-            {
-                throw new IOException($"无法导出 {image.Name}：{ex.Message}", ex);
-            }
-            yield return frame;
+            using var stream = File.OpenRead(image.Path);
+            var bitmap = BitmapDecoder.Create(stream, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None).Frames[0];
+            var size = new Size(bitmap.PixelWidth, bitmap.PixelHeight);
+            var labels = YoloAnnotationFile.Read(image.Label, size, dataset.Options, cancellation);
+            if (labels.Snapshot.Text == null)
+                throw new IOException("导出过程中标签文件已移除。");
+            return new(image, size, ColorDepth(bitmap.Format), labels.Shapes);
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            throw new IOException($"无法导出 {image.Name}：{ex.Message}", ex);
+        }
+    }
+
+    private static void CopyCancelable(Stream source, Stream destination, CancellationToken cancellation)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(128 * 1024);
+        try
+        {
+            while (true)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                int size = source.Read(buffer, 0, buffer.Length);
+                if (size == 0)
+                    return;
+                destination.Write(buffer, 0, size);
+            }
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
+    }
+
+    private static void CopyImage(string path, string dest, CancellationToken cancellation)
+    {
+        if (!cancellation.CanBeCanceled)
+        {
+            File.Copy(path, dest);
+            return;
+        }
+        using (var source = File.OpenRead(path))
+        using (var target = new FileStream(dest, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            CopyCancelable(source, target, cancellation);
+        File.SetLastWriteTimeUtc(dest, File.GetLastWriteTimeUtc(path));
     }
 
     internal static int ColorDepth(PixelFormat format) =>
@@ -229,24 +278,6 @@ internal static class AnnotationExporter
         });
     }
 
-    private static void WriteCocoFrame(ExportFrame frame, AnnotationTask task, bool includeImages, int id,
-                                       List<object> images, List<object> annotations)
-    {
-        string filename = includeImages ? Path.Combine("images", frame.Image.Name) : frame.Image.Name;
-        images.Add(new { id, file_name = PortablePath(filename), width = (int)frame.Size.Width, height = (int)frame.Size.Height });
-        foreach (var shape in frame.Shapes)
-        {
-            Rect bounds = Bounds(shape.Vertices);
-            annotations.Add(new
-            {
-                id = annotations.Count + 1, image_id = id, category_id = CategoryId(shape.ClassId), iscrowd = 0,
-                bbox = new[] { bounds.X, bounds.Y, bounds.Width, bounds.Height },
-                area = task == AnnotationTask.Det ? bounds.Width * bounds.Height : PolygonArea(shape.Vertices),
-                segmentation = task == AnnotationTask.Det ? Array.Empty<double[]>() : new[] { Coordinates(shape.Vertices) }
-            });
-        }
-    }
-
     private static string CreatePath(string root, string section, string relative)
     {
         string path = Path.GetFullPath(Path.Combine(root, section, relative));
@@ -267,8 +298,18 @@ internal static class AnnotationExporter
     private static string PortablePath(string path) => path.Replace('\\', '/');
     private static string Invariant(double value) => value.ToString("0.########", CultureInfo.InvariantCulture);
     private static double[] Coordinates(Point[] points) => points.SelectMany(p => new[] { p.X, p.Y }).ToArray();
-    private static Rect Bounds(Point[] points) => new(new Point(points.Min(p => p.X), points.Min(p => p.Y)),
-                                                      new Point(points.Max(p => p.X), points.Max(p => p.Y)));
+    private static Rect Bounds(Point[] points)
+    {
+        Point min = points[0], max = points[0];
+        foreach (Point point in points.AsSpan(1))
+        {
+            min.X = Math.Min(min.X, point.X);
+            min.Y = Math.Min(min.Y, point.Y);
+            max.X = Math.Max(max.X, point.X);
+            max.Y = Math.Max(max.Y, point.Y);
+        }
+        return new(min, max);
+    }
     private static double PolygonArea(Point[] points)
     {
         double sum = 0;

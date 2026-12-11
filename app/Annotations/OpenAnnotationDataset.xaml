@@ -28,7 +28,7 @@
                 <ComboBoxItem Content="rad（弧度）" />
                 <ComboBoxItem Content="deg（角度）" />
             </ComboBox>
-            <c:CopyableText Text="新标签格式" VerticalAlignment="Center" Margin="12,0,4,0" />
+            <c:CopyableText x:Name="NewObbFormatLabel" Text="新标签格式" VerticalAlignment="Center" Margin="12,0,4,0" />
             <ComboBox x:Name="NewObbFormat" SelectedIndex="0" AutomationProperties.Name="新旋转框标签格式">
                 <ComboBoxItem Content="四点" />
                 <ComboBoxItem Content="中心 + 角度" />

@@ -16,10 +16,16 @@ public partial class AnnotationEditor
         if (dialog.ShowDialog() != true || dialog.Options is not ExportOptions options)
             return;
         _lastExportDirectory = options.Directory;
+        if (options.CurrentOnly && BatchReviewIncomplete && Dirty)
+        {
+            ShowNote("请完成当前图像的候选复核后再导出。");
+            return;
+        }
 
-        // 当前画面使用内存中的已采纳对象，候选轮廓和未闭合草稿留在画布。
-        ExportFrame? current = CanEdit && (Dirty || _snapshot?.Text != null)
-            ? new(dataset.Images[_imageIndex], ImageSize, AnnotationExporter.ColorDepth(_image!.Photo!.Format), _shapes)
+        // 批量复核中尚未确认的编辑不进入导出快照。
+        ExportFrame? current = CanEdit && ((Dirty && !BatchReviewIncomplete) || _snapshot?.Text != null)
+            ? new(dataset.Images[_imageIndex], ImageSize, AnnotationExporter.ColorDepth(_image!.Photo!.Format),
+                BatchReviewIncomplete ? _saved : _shapes)
             : null;
         if (options.CurrentOnly && current == null)
         {
@@ -27,19 +33,9 @@ public partial class AnnotationEditor
             return;
         }
 
-        SetLoading(true, "正在导出标注…");
-        try
-        {
-            var result = await Task.Run(() => AnnotationExporter.Export(dataset, current, options));
+        var result = await RunDatasetOperation("导出", (progress, cancellation) =>
+            AnnotationExporter.ExportWithProgress(dataset, current, options, progress, cancellation));
+        if (result != null)
             ShowNote($"已导出 {result.Images} 张图像的标签和 {result.Objects} 个对象 · {result.Directory}");
-        }
-        catch (Exception ex)
-        {
-            ShowNote("导出失败 · " + ex.Message, true);
-        }
-        finally
-        {
-            SetLoading(false);
-        }
     }
 }

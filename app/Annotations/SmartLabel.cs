@@ -10,13 +10,14 @@ namespace DataEnhance.Annotations;
 internal sealed class SmartLabel
 {
     private sealed record Request(PointPromptModel Model, BitmapSource Image, AnnotationTask Task, Point Target,
-                                  bool SmallTarget, int Offset);
+                                  bool SmallTarget, int Offset, SamPrompt[]? Prompts = null);
 
     private readonly DispatcherTimer _settle = new() { Interval = TimeSpan.FromMilliseconds(140) };
     private Request? _latest;
     private bool _ready, _running;
     private Point[]? _proposal;
     internal PointPromptModel? Model { get; private set; }
+    internal Point[]? CurrentProposal => _proposal;
     internal event Action<Point[]?>? ProposalChanged;
     internal event Action<string>? Failed;
     internal event Action<string>? StatusChanged;
@@ -49,6 +50,16 @@ internal sealed class SmartLabel
         Reset();
         _latest = new(Model, image, task, point, smallTarget, offset);
         _settle.Start();
+    }
+
+    internal void Refine(BitmapSource image, AnnotationTask task, SamPrompt[] prompts, bool smallTarget, int offset)
+    {
+        Reset();
+        if (Model == null || prompts.Length == 0)
+            return;
+        _latest = new(Model, image, task, prompts[0].Pixel, smallTarget, offset, prompts);
+        _ready = true;
+        _ = RunLatest();
     }
 
     internal bool Reset()
@@ -87,18 +98,24 @@ internal sealed class SmartLabel
             (Point[]? Shape, bool Removed) result = default;
             if (request.SmallTarget)
             {
-                var region = PointPromptModel.DetailRegion(request.Image, request.Target);
-                byte[] rgb = await Task.Run(() => ReadRgb(request.Image, region));
-                if (!ReferenceEquals(_latest, request))
-                    return;
-                result = await Trace(request, region, null, rgb);
+                var region = request.Prompts == null ? PointPromptModel.DetailRegion(request.Image, request.Target) :
+                    PointPromptModel.PromptRegion(request.Image, request.Prompts);
+                if (region.Width <= 256 && region.Height <= 256)
+                {
+                    byte[] rgb = await Task.Run(() => ReadRgb(request.Image, region));
+                    if (!ReferenceEquals(_latest, request))
+                        return;
+                    result = await Trace(request, region, null, rgb);
+                }
             }
             if (!ReferenceEquals(_latest, request))
                 return;
             // 稳定的高对比度小目标可直接用源像素提取。其余目标交给局部或整图的点提示模型。
             if (result.Shape == null && !result.Removed)
             {
-                var mask = await Task.Run(() => request.Model.Predict(request.Image, request.Target, request.SmallTarget));
+                var mask = await Task.Run(() => request.Prompts == null
+                    ? request.Model.Predict(request.Image, request.Target, request.SmallTarget)
+                    : request.Model.PredictPrompts(request.Image, request.Prompts, request.SmallTarget));
                 if (!ReferenceEquals(_latest, request))
                     return;
                 if (mask != null)
@@ -112,7 +129,8 @@ internal sealed class SmartLabel
                     ProposalChanged?.Invoke(_proposal);
                 else
                     StatusChanged?.Invoke(result.Removed ? "内缩后没有剩余轮廓，请减小内缩像素数。" :
-                        "当前位置没有可用的标注轮廓。");
+                        request.Prompts == null ? "当前位置没有可用的标注轮廓。" :
+                        "当前提示没有形成可用的单一轮廓。可撤回、补点或调整局部范围。");
             }
         }
         catch (Exception ex)
@@ -147,6 +165,9 @@ internal sealed class SmartLabel
                 ["width"] = Format(region.Width), ["height"] = Format(region.Height),
                 ["smallTarget"] = request.SmallTarget ? "1" : "0"
             };
+            if (request.Prompts is { Length: > 1 } prompts)
+                args["promptPoints"] = string.Join(' ', prompts.Select(prompt =>
+                    $"{Format(prompt.Pixel.X - region.X)} {Format(prompt.Pixel.Y - region.Y)} {(prompt.Foreground ? 1 : 0)}"));
             if (request.Offset != 0)
             {
                 args["contourOffset"] = Format(request.Offset);
@@ -196,8 +217,15 @@ internal sealed class SmartLabel
             var points = new Point[coords.Length / 2];
             for (int i = 0; i < points.Length; i++)
                 points[i] = new(coords[2 * i] + region.X, coords[2 * i + 1] + region.Y);
-            return (AnnotationGeometry.IsEditableShape(request.Task, points,
-                new Size(request.Image.PixelWidth, request.Image.PixelHeight)) ? points : null, false);
+            if (!AnnotationGeometry.IsEditableShape(request.Task, points,
+                new Size(request.Image.PixelWidth, request.Image.PixelHeight)))
+                return (null, false);
+            // YOLO Seg 只保留外轮廓，孔洞或简化后的边界不能覆盖相反提示。
+            if (request.Task == AnnotationTask.Seg && request.Offset == 0 &&
+                request.Prompts is { Length: > 1 } polygonPrompts &&
+                polygonPrompts.Any(prompt => AnnotationGeometry.Hits(points, prompt.Pixel, 0) != prompt.Foreground))
+                return (null, false);
+            return (points, false);
         }
         finally
         {
