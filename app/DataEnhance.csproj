@@ -44,6 +44,10 @@
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </Content>
   </ItemGroup>
+  <Target Name="ReportOptionalPointPromptModels" BeforeTargets="PrepareForBuild"
+          Condition="!Exists('..\build\PointPromptModels\SAM2.1-Tiny\vision_encoder.onnx') Or !Exists('..\build\PointPromptModels\SAM2.1-Small\vision_encoder.onnx') Or (!Exists('..\build\SlimSAM\vision_encoder_quantized.onnx') And !Exists('..\build\SlimSAM\vision_encoder.onnx'))">
+    <Message Importance="high" Text="Optional point-prompt models are not fully staged. Run setup-models.ps1 -SourceModels with a complete Models folder. See docs/build-debug.md." />
+  </Target>
   <!-- Files are resolved at execution time, after the solution built both workers.
        Never copy Release binaries into a Debug app (or vice versa). -->
   <Target Name="CopyNativeWorkers" AfterTargets="Build">

@@ -10,16 +10,25 @@
 
 ## 配置 SDK（只做一次）
 
-复制根目录 build.local.props.example 为 build.local.props，修改 OpenCvRoot、OpenCvVersion、OpenCvToolset、HalconRoot。
-例如 OpenCvVersion=4120 表示 opencv_world4120.lib / opencv_world4120d.lib。
-也可按环境变量 OPENCV_ROOT、HALCONROOT 或 MSBuild 属性配置。
-本机配置不提交到 Git。
+在克隆目录运行 `.\setup-opencv.ps1 -OpenCvRoot "C:\SDK\opencv\build"`，传入本机 OpenCV 解压目录或 `build` 目录。脚本默认核对 Debug 和 Release 的头文件、导入库和运行时 DLL，再写入本机的 `build.local.props`。检查失败时会列出缺失文件。加 `-CheckOnly` 可只检查，使用 `-Configuration Debug` 或 `-Configuration Release` 可限定配置。
+
+路径优先使用显式参数，其次读取现有本机配置，再查找环境变量 `OPENCV_ROOT`。自定义 SDK 布局可用 `-OpenCvVersion` 与 `-OpenCvToolset` 指定版本编号和工具集目录。例如 `4120` 对应 `opencv_world4120.lib` 与 `opencv_world4120d.lib`。HALCON 可通过 `-HalconRoot` 或环境变量 `HALCONROOT` 设置。
+
+需要直接指定库文件时，参考 [build.local.props.example](../build.local.props.example) 并在本机配置中使用 MSBuild 的 `OpenCvLibrary` 和 `OpenCvRuntime` 属性，构建时由原生项目校验。Git 忽略本机配置。Visual Studio 已打开解决方案时可重新打开以加载新配置。
 
 构建完整解决方案时，HalconWorker 从 HalconRoot 暂存 HALCON x64 转换所需的 DLL，WPF 构建和发布将其复制至 halcon/bin/x64-win64。发布包不从 SDK 复制许可证。构建时可单独传入 -HalconRoot 指向选定的 SDK。
 
 ### 点提示模型部署
 
 点提示通过 NuGet 的 Microsoft.ML.OnnxRuntime 在 CPU 上运行。构建时把下表中的目录内容复制到程序的 `Models/` 下。SAM 2.1 的 `vision_encoder.onnx` 和 `prompt_encoder_mask_decoder.onnx` 各自需要同名的 `.onnx_data` 文件。保留模型目录内的许可证和来源记录。
+
+如果已有可运行的构建或发布包，可在克隆目录用下列命令一次性导入 `Models` 下的三套模型。脚本检查完整性，再准备下表中的目录。重新加载解决方案并构建后，Debug、Release 和发布包各自获得需要的模型。
+
+    .\setup-models.ps1 -SourceModels "<已有 Models 目录>"
+    .\build.ps1 -Configuration Debug
+    .\build.ps1 -Configuration Release
+
+也可运行 `.\build.ps1 -Configuration Debug -ModelSource "<已有 Models 目录>"`。首次准备模型时，可按表格从原始来源取得权重，并保留许可证和来源记录。
 
 | 模型 | 构建暂存目录 | ONNX 来源 |
 | --- | --- | --- |

@@ -39,7 +39,7 @@
     </Link>
   </ItemDefinitionGroup>
   <Target Name="ValidateNativeSdks" BeforeTargets="PrepareForBuild">
-    <Error Condition="!Exists('$(OpenCvRoot)\include\opencv2\opencv.hpp')" Text="OpenCV headers not found. Set OPENCV_ROOT or build.local.props." />
+    <Error Condition="!Exists('$(OpenCvRoot)\include\opencv2\opencv.hpp')" Text="OpenCV headers not found. Run setup-opencv.ps1 -OpenCvRoot with your OpenCV C++ SDK directory, or set OPENCV_ROOT." />
     <Error Condition="!Exists('$(OpenCvLibrary)')" Text="Missing $(Configuration) OpenCV library: $(OpenCvLibrary)" />
     <Error Condition="!Exists('$(OpenCvRuntime)')" Text="Missing $(Configuration) OpenCV runtime: $(OpenCvRuntime)" />
   </Target>

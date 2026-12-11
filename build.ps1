@@ -1,28 +1,26 @@
 ﻿param(
     [ValidateSet('Debug','Release')][string]$Configuration='Release',
-    [string]$OpenCvRoot=$env:OPENCV_ROOT,
+    [string]$OpenCvRoot,
     [string]$HalconRoot=$env:HALCONROOT,
-    [string]$OpenCvVersion='4120',
-    [string]$OpenCvToolset='vc16',
+    [string]$OpenCvVersion,
+    [string]$OpenCvToolset,
     [switch]$NoPublish,
-    [switch]$NoNativeSymbols
+    [switch]$NoNativeSymbols,
+    [string]$ModelSource
 )
 $ErrorActionPreference='Stop'
 $root=$PSScriptRoot
 $local=Join-Path $root 'build.local.props'
-# 未显式传入 SDK 路径时，沿用本机 build.local.props。
-if($OpenCvRoot -or !(Test-Path $local)){
-    if(!$OpenCvRoot){throw 'Copy build.local.props.example to build.local.props or specify -OpenCvRoot.'}
-    if(!(Test-Path "$OpenCvRoot\include\opencv2\opencv.hpp")){throw "Invalid OpenCV SDK: $OpenCvRoot"}
-    $esc=[Security.SecurityElement]
-    @"
-<Project><PropertyGroup>
-  <OpenCvRoot>$($esc::Escape($OpenCvRoot))</OpenCvRoot>
-  <OpenCvVersion>$($esc::Escape($OpenCvVersion))</OpenCvVersion>
-  <OpenCvToolset>$($esc::Escape($OpenCvToolset))</OpenCvToolset>
-  <HalconRoot>$($esc::Escape($HalconRoot))</HalconRoot>
-</PropertyGroup></Project>
-"@ | Set-Content -Encoding utf8 $local
+# 首次构建或显式调整 OpenCV 时复用配置脚本。已有自定义 MSBuild 配置在原生项目中校验。
+if ($OpenCvRoot -or $OpenCvVersion -or $OpenCvToolset -or !(Test-Path -LiteralPath $local)) {
+    $sdkOptions = @{ Configuration = $Configuration }
+    foreach ($name in 'OpenCvRoot','OpenCvVersion','OpenCvToolset','HalconRoot') {
+        if ($PSBoundParameters.ContainsKey($name)) { $sdkOptions[$name] = $PSBoundParameters[$name] }
+    }
+    & (Join-Path $root 'setup-opencv.ps1') @sdkOptions
+}
+if ($ModelSource) {
+    & (Join-Path $root 'setup-models.ps1') -SourceModels $ModelSource
 }
 # 使用 Visual Studio 的 MSBuild 编译解决方案中的 C++ 项目。
 $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'

@@ -5,9 +5,14 @@
 
 ## 快速开始
 
-1. 安装 Visual Studio（C++ 桌面开发、.NET 桌面开发）、.NET 10 SDK、Windows SDK，以及 x64 OpenCV SDK。
-2. 复制 [build.local.props.example](build.local.props.example) 为 build.local.props，填写本机 SDK 路径。HALCON SDK 可选。
-3. **双击 [DataEnhance.sln](DataEnhance.sln)**，选 Debug | x64 或 Release | x64，将 DataEnhance 设为启动项目，按 F5。
+1. 克隆仓库。安装 Visual Studio（C++ 桌面开发、.NET 桌面开发）、.NET 10 SDK、Windows SDK，以及带 C++ 库的 x64 OpenCV SDK。默认配置使用 [OpenCV 4.12.0](https://github.com/opencv/opencv/releases/tag/4.12.0) 的 `vc16` 目录布局。HALCON SDK 可选。
+2. 在克隆目录打开 PowerShell，运行以下命令。将示例路径换为本机解压目录或其 `build` 子目录。
+
+       .\setup-opencv.ps1 -OpenCvRoot "C:\SDK\opencv\build"
+
+   脚本会核对头文件、Debug 和 Release 的 `.lib` 与 `.dll`，通过后生成 Git 忽略的 `build.local.props`。已设置 `OPENCV_ROOT` 时可省略路径。只检查可加 `-CheckOnly`。
+
+3. 打开 [DataEnhance.sln](DataEnhance.sln)，选择 **Debug | x64** 或 **Release | x64**，将 **DataEnhance** 设为启动项目，按 F5。若配置前已打开解决方案，关闭后重新打开以加载本机配置。
 4. 或在 PowerShell 中执行：
 
        .\build.ps1 -Configuration Debug
@@ -15,6 +20,12 @@
 
 Release 默认发布到 release/DataEnhance.exe；Debug 主程序在 artifacts/app/Debug/DataEnhance.exe。
 本仓库不包含第三方 SDK、发布文件、测试图片和本机配置。部署请保留同一发布目录中 exe、dll、.NET 配置文件。
+
+使用 SAM 智能标注时，从旧构建或完整发布包导入模型，再重新构建。也可用 `build.ps1 -ModelSource` 在同一条命令中导入并编译。
+
+    .\setup-models.ps1 -SourceModels "<已有构建或发布包的 Models 目录>"
+
+只安装了一种配置的 OpenCV 时，可用 `-Configuration Debug` 或 `-Configuration Release` 检查该配置。若出现 `VisionWorker not built`，先查看前面的原生项目错误，然后构建整个解决方案。其他版本或自定义库路径见[构建与调试](docs/build-debug.md#配置-sdk只做一次)。
 
 ## 功能
 
